@@ -1,29 +1,28 @@
 """
-HOOD Financial Model Validator
-===============================
-
-Checks a built workbook in four layers:
+Checks a built workbook in four layers.
 
   FILES      the CSVs, the manifest and the workbook exist and agree on periods
   DATA       the actuals obey the accounting identities
-  STRUCTURE  every forecast, valuation and sensitivity cell holds a formula, labels sit
-             where the layout says, and inputs are within bounds
-  VALUES     the workbook is recalculated with LibreOffice and the numbers are checked:
-             no error cells, the balance sheet balances, cash ties to the cash flow, the
-             DCF equals the center of its grid, sensitivity centers equal the statements,
-             and the historical quarters add up to the reported full years
+  STRUCTURE  every forecast, valuation and table cell holds a formula, labels sit where the
+             layout says, each driver links to its own input, and inputs are within bounds
+  VALUES     the workbook is recalculated with LibreOffice and every number is compared:
+             actuals with the model CSVs, and the forecast, both DCFs, the exit values and
+             every table cell with the same model worked out in Python by src/rebuild.py
+             from the workbook's own yellow cells
 
-Rows and columns are found by their labels, so moving a row cannot make a check read the
-wrong cell. The DCF and exit values are also worked out again here in Python, from the
-statement figures, so a broken Valuation formula fails even if it is still a formula.
+Editing a yellow cell moves both sides, so an edited workbook still passes. Editing
+anything else does not.
 
 Without LibreOffice the VALUES layer is skipped with a warning. Set REQUIRE_RECALC=1 to
 turn that into a failure, as CI does.
 
-Usage:
+USAGE
   python -m src.validate_model                    # base workbook
   python -m src.validate_model --scenario bull    # bull workbook
   python -m src.validate_model --file path.xlsx   # any workbook this project built
+
+--file also works with an empty data/ folder. It then skips the checks that need the CSVs
+and says so.
 
 Exit code 0 if every check passed, 1 otherwise.
 """
@@ -33,11 +32,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Mapping, Optional
 
 import pandas as pd
 import yaml
@@ -56,6 +57,7 @@ from config import (
     TICKER,
     VAL_ROW,
 )
+from src import rebuild
 from src.build_excel_model import (
     ASSUMPTION_BOUNDS,
     ASSUMPTIONS_SPEC,
@@ -63,6 +65,7 @@ from src.build_excel_model import (
     CHECKS_TITLE,
     OPENING,
     SCENARIOS,
+    STEP_BOUNDS,
     assumption_rows,
     workbook_path,
 )
@@ -77,6 +80,7 @@ CSVS = {
 }
 TOLERANCE = 1.0  # $M, for statement ties
 PRICE_TOLERANCE = 0.005  # $ per share
+CELL_TOLERANCE = 1e-4  # for a cell against the same cell worked out in Python
 
 # Labels that must sit on the row the layout gives them.
 EXPECTED_LABELS = {
@@ -113,10 +117,23 @@ EXPECTED_LABELS = {
         {
             "EV": "Enterprise Value",
             "Price": "DCF Value per Share ($)",
+            "TV EBITDA": f"Implied EV / EBITDA at 12/31/{FCST_YEARS[-1][2:6]}",
             "Exit Price": "Exit Multiple Value per Share ($)",
+            "Exit Growth": f"Implied Perpetual Growth after {FCST_YEARS[-1][2:6]}",
+            "Sum DCF": "DCF, SBC added back (headline)",
         },
     ),
 }
+
+# The yellow axis steps of the tables.
+STEP_CELLS = {
+    "wacc_step": ("Valuation", f"B{VAL_ROW['grid_hdr'] - 1}"),
+    "growth_step": ("Valuation", f"C{VAL_ROW['grid_hdr'] - 1}"),
+    "txn_step": ("Sensitivity Analysis", "B3"),
+    "opex_step": ("Sensitivity Analysis", "C3"),
+    "ni_step": ("Sensitivity Analysis", "D3"),
+}
+WACC_CHECK = "WACC is above terminal growth"
 
 # Rows that hold text, a separator or nothing in the forecast columns.
 NOT_A_FORECAST_ROW = {
@@ -129,6 +146,56 @@ NOT_A_FORECAST_ROW = {
     "credit_header",
     "note",
     "LTM Revenue",
+}
+
+# (sheet, row label, input key) for each forecast row that one input drives. {y} is the year.
+DRIVERS = [
+    ("Income Statement", "Transaction-based Revenue", "txn_growth_y{y}"),
+    ("Income Statement", "Net Interest Revenue", "ni_growth_y{y}"),
+    ("Income Statement", "Other Revenue", "other_growth_y{y}"),
+    ("Income Statement", "Operating Expenses (ex. SBC)", "opex_pct_y{y}"),
+    ("Income Statement", "Stock-Based Compensation", "sbc_pct_y{y}"),
+    ("Income Statement", "Other Income", "other_income"),
+    ("Income Statement", "Tax Expense", "tax_rate_y{y}"),
+    ("Income Statement", "Diluted Shares (millions)", "shares_diluted"),
+    ("Balance Sheet", "Cash & Cash Equivalents", "min_cash"),
+    ("Balance Sheet", "Receivables from Brokers", "recv_pct"),
+    ("Balance Sheet", "Accounts Payable & Accrued", "pay_pct"),
+    ("Balance Sheet", "Corporate Debt", "min_cash"),
+    ("Cash Flow", "Depreciation & Amortization", "da_pct"),
+    ("Cash Flow", "Capital Expenditures", "capex_pct"),
+]
+
+# Row label in the workbook -> row name in the model CSV, for the rows that are typed in.
+REPORTED_ROWS = {
+    "Income Statement": {
+        "Transaction-based Revenue": "Transaction-based Revenue",
+        "Net Interest Revenue": "Net Interest Revenue",
+        "Other Revenue": "Other Revenue",
+        "Total Revenue": "Total Revenue",
+        "Total Operating Expenses": "Operating Expenses",
+        "Stock-Based Compensation": "Stock-Based Compensation",
+        "Tax Expense": "Tax Provision",
+        "Net Income": "Net Income",
+        "Diluted Shares (millions)": "Diluted Shares",
+    },
+    "Balance Sheet": {
+        "Cash & Cash Equivalents": "Cash & Cash Equivalents",
+        "Restricted Cash": "Restricted Cash",
+        "Receivables from Brokers": "Receivables",
+        "Accounts Payable & Accrued": "Payables",
+        "Securities Loaned (customer collateral)": "Securities Loaned",
+        "Corporate Debt": "Corporate Debt",
+        "Stockholders' Equity": "Stockholders' Equity",
+    },
+    "Cash Flow": {
+        "Net Income": "Net Income",
+        "Stock-Based Compensation": "Stock-Based Compensation",
+        "Depreciation & Amortization": "Depreciation & Amortization",
+        "Cash from Operations": "Cash from Operations",
+        "Capital Expenditures": "Capital Expenditures",
+        "Free Cash Flow": "Free Cash Flow",
+    },
 }
 
 PASS = "\033[32mPASS\033[0m"
@@ -171,7 +238,7 @@ def col_of(ws, period: str, header_row: int = 3) -> int:
 def number(ws, row: int, col: int) -> float:
     """A calculated number, or a ValueError naming the cell."""
     cell = ws.cell(row=row, column=col)
-    if isinstance(cell.value, bool) or not isinstance(cell.value, (int, float)):
+    if not is_number(cell.value):
         raise ValueError(f"{ws.title}!{cell.coordinate} is {cell.value!r}, not a number")
     return float(cell.value)
 
@@ -179,6 +246,10 @@ def number(ws, row: int, col: int) -> float:
 def value(ws, label: str, period: str) -> float:
     """A calculated number found by row label and period."""
     return number(ws, row_of(ws, label), col_of(ws, period))
+
+
+def is_number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
 def is_formula(cell) -> bool:
@@ -190,9 +261,17 @@ def is_formula(cell) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def check_files(path: Path) -> dict[str, pd.DataFrame]:
+def check_files(path: Path, need_csvs: bool) -> dict[str, pd.DataFrame]:
     """Files exist and the manifest matches them. Returns the CSVs it could load."""
     logger.info("\n── Files ──")
+    if not need_csvs and not any(csv.exists() for csv, _ in CSVS.values()):
+        logger.warning(
+            "  SKIPPED: %s has no model CSVs, so the actuals are not compared with their source. "
+            "Run python main.py --sample first to include that.",
+            DATA_DIR,
+        )
+        check(path.exists(), f"Workbook present: {path.name}")
+        return {}
     frames = {}
     for key, (csv, _) in CSVS.items():
         if check(csv.exists(), f"CSV present: {csv.name}"):
@@ -272,11 +351,15 @@ def check_data(frames: dict[str, pd.DataFrame]) -> None:
 def _valuation_formula_cells() -> list[str]:
     """Every cell of the Valuation sheet that must be a formula."""
     R = VAL_ROW
-    cells = [f"{c}{r}" for r in range(R["FCF"], R["PV FCF ex SBC"] + 1) for c in "BCDE"]
-    cells += [f"F{R['FCF']}", f"F{R['FCF ex SBC']}"]
-    cells += [f"{c}{r}" for r in range(R["Sum PV"], R["Price"] + 1) for c in "BC"]
-    cells += [f"{c}{r}" for r in range(R["Exit Metric"], R["Exit Price"] + 1) for c in "BC"]
-    cells += [f"B{r}" for r in range(R["Sum DCF"], R["Sum Revenue"] + 1)]
+    blocks = [
+        ("FCF", "PV FCF ex SBC", "BCDE"),
+        ("Sum PV", "TV Revenue", "BC"),
+        ("Exit Metric", "Exit Growth", "BC"),
+        ("Sum DCF", "Sum Revenue", "BCD"),
+    ]
+    cells = [
+        f"{c}{r}" for top, end, cols in blocks for r in range(R[top], R[end] + 1) for c in cols
+    ]
     return cells + _table_cells(R["grid_hdr"])
 
 
@@ -331,46 +414,52 @@ def check_structure(wb, flagged: list[tuple[str, str, str]]) -> None:
         f"{len(bad)} blank or typed-in: {bad[:6]}",
     )
     ws = wb["Sensitivity Analysis"]
-    bad = [a for row in SENS_ROW.values() for a in _table_cells(row) if not is_formula(ws[a])]
+    revenue = [f"G{SENS_ROW[t] + i}" for t in ("FCF", "Net Income") for i in range(1, 6)]
+    tables = [a for row in SENS_ROW.values() for a in _table_cells(row)]
+    bad = [a for a in tables + revenue if not is_formula(ws[a])]
     check(
         not bad,
         "Sensitivity Analysis: all axes and table cells are formulas",
         f"{len(bad)} blank or typed-in: {bad[:6]}",
     )
 
-    ws = wb["Income Statement"]
-    unlinked = [
-        f"{label} {year}"
-        for year in FCST_YEARS
-        for label in (
-            "Transaction-based Revenue",
-            "Net Interest Revenue",
-            "Other Revenue",
-            "Operating Expenses (ex. SBC)",
-            "Stock-Based Compensation",
-        )
-        if "Assumptions!" not in str(ws.cell(row_of(ws, label), col_of(ws, year)).value)
-    ]
-    check(
-        not unlinked, "Revenue and cost forecasts link to the Assumptions sheet", f"{unlinked[:6]}"
-    )
+    rows_by_key = assumption_rows()
+    mislinked = []
+    for sheet, label, key in DRIVERS:
+        ws = wb[sheet]
+        for y, year in enumerate(FCST_YEARS, start=1):
+            formula = str(ws.cell(row_of(ws, label), col_of(ws, year)).value)
+            want = rows_by_key[key.format(y=y)]
+            if {int(r) for r in re.findall(r"Assumptions!\$B\$(\d+)", formula)} != {want}:
+                mislinked.append(f"{label} {year} should use Assumptions!B{want}: {formula}")
+    check(not mislinked, "Each forecast driver links to its own input", "; ".join(mislinked[:3]))
 
     ws = wb["Assumptions"]
-    rows_by_key = assumption_rows()
     label_by_key = {item[3]: item[0] for item in ASSUMPTIONS_SPEC if item is not None and item[3]}
     problems = []
     for key, row in rows_by_key.items():
         v, (low, high) = ws.cell(row=row, column=2).value, ASSUMPTION_BOUNDS[key]
         if ws.cell(row=row, column=1).value != label_by_key[key]:
             problems.append(f"A{row} should be '{label_by_key[key].strip()}'")
-        elif isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
+        elif not is_number(v) or not low <= v <= high:
             problems.append(f"{key}={v} (allowed {low} to {high})")
+        elif key == "mid_year" and v not in (0, 1):
+            problems.append(f"mid_year={v} (must be 0 or 1)")
+    for sheet, ref in STEP_CELLS.values():
+        v = wb[sheet][ref].value
+        if not is_number(v) or not STEP_BOUNDS[0] <= v <= STEP_BOUNDS[1]:
+            problems.append(f"{sheet}!{ref}={v} (allowed {STEP_BOUNDS[0]} to {STEP_BOUNDS[1]})")
+    check(not problems, "Every input is a number within bounds", "; ".join(problems[:4]))
+
     wacc, growth = (
         ws.cell(row=rows_by_key[k], column=2).value for k in ("wacc", "terminal_growth")
     )
-    if isinstance(wacc, (int, float)) and isinstance(growth, (int, float)) and wacc <= growth:
-        problems.append("WACC must be above terminal growth")
-    check(not problems, "Every assumption is a number within bounds", "; ".join(problems[:4]))
+    if is_number(wacc) and is_number(growth):
+        check(
+            round(wacc - growth, 6) > 0,
+            WACC_CHECK,
+            f"WACC is {wacc:.1%} and growth is {growth:.1%}. The DCF has no answer and shows n/a.",
+        )
 
     unmarked = []
     for sheet, line, period in flagged:
@@ -389,8 +478,11 @@ def check_structure(wb, flagged: list[tuple[str, str, str]]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def check_values(wb) -> None:
-    """Checks on calculated numbers. wb is a recalculated workbook read with data_only."""
+def check_values(wb, frames: dict[str, pd.DataFrame]) -> None:
+    """Checks on calculated numbers. wb is a recalculated workbook read with data_only.
+
+    frames holds the model CSVs, or nothing if there are none to compare with.
+    """
     logger.info("\n── Recalculated values ──")
     errors = [
         f"{ws.title}!{c.coordinate}={c.value}"
@@ -401,12 +493,20 @@ def check_values(wb) -> None:
     ]
     check(not errors, "No error cells", f"{len(errors)} found: {errors[:5]}")
 
+    tests: list[tuple[str, Callable[..., list[str]]]] = []
+    if len(frames) == len(CSVS):
+        tests.append(
+            ("Every actual matches the model CSVs", lambda book: _actuals(book, frames)),
+        )
     for name, test in (
-        ("Forecast income statement adds up", _income_statement),
+        *tests,
+        ("Every forecast cell matches an independent rebuild", _forecast),
+        ("Every Valuation number matches an independent rebuild", _valuation),
+        ("Every sensitivity cell matches a full rerun of the model", _sensitivity),
+        ("FY actuals and headline results are linked correctly", _links),
         ("Balance sheet balances in every forecast year (±$1M)", _balance_sheet),
         ("Balance Sheet cash = Cash Flow ending cash (±$1M)", _cash_tie),
         ("Equity grows by net income + SBC (±$1M)", _equity_roll),
-        ("DCF and exit values match an independent calculation", _valuation),
         ("Headline DCF = center of the WACC x growth grid", _grid_center),
         (
             "Sensitivity centers = FCF, net income and revenue on the statements",
@@ -417,29 +517,145 @@ def check_values(wb) -> None:
     ):
         try:
             problems = test(wb)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, ZeroDivisionError) as exc:
             problems = [str(exc)]
         check(not problems, name, "; ".join(problems[:4]))
 
 
-def _income_statement(wb) -> list[str]:
-    ws, out = wb["Income Statement"], []
-    for year in FCST_YEARS:
+def _model_inputs(wb) -> tuple[dict[str, float], list[pd.DataFrame]]:
+    """What the rebuild starts from: the yellow cells, and the typed-in actuals as frames."""
+    a = {k: number(wb["Assumptions"], r, 2) for k, r in assumption_rows().items()}
+    frames = []
+    for sheet, rows in REPORTED_ROWS.items():
+        ws = wb[sheet]
+        quarters = [c for c in ws[3] if str(c.value).startswith("Q")]
+        table = {
+            q.value: [ws.cell(row_of(ws, label), q.column).value for label in rows]
+            for q in quarters
+        }
+        df = pd.DataFrame(table, index=list(rows.values()))
+        frames.append(df.apply(pd.to_numeric, errors="coerce"))
+    return a, frames
 
-        def v(label: str) -> float:
-            return value(ws, label, year)
 
-        revenue = v("Transaction-based Revenue") + v("Net Interest Revenue") + v("Other Revenue")
-        operating = revenue - v("Operating Expenses (ex. SBC)") - v("Stock-Based Compensation")
-        net = operating + v("Other Income") - v("Tax Expense")
-        for label, expected in (
-            ("Total Revenue", revenue),
-            ("Operating Income", operating),
-            ("Net Income", net),
-            ("Diluted EPS ($)", net / v("Diluted Shares (millions)")),
-        ):
-            if abs(v(label) - expected) > 0.01:
-                out.append(f"{label} {year} is {v(label):,.2f}, parts give {expected:,.2f}")
+def _steps(wb, *names: str) -> dict[str, float]:
+    out = {}
+    for name in names:
+        sheet, ref = STEP_CELLS[name]
+        out[name] = number(wb[sheet], wb[sheet][ref].row, wb[sheet][ref].column)
+    return out
+
+
+def _differs(found: object, expected: Optional[float]) -> bool:
+    """Compare a calculated cell with its rebuilt value. None stands for n/a."""
+    if expected is None:
+        return found != "n/a"
+    if not isinstance(found, (int, float)) or isinstance(found, bool):
+        return True
+    return not math.isclose(found, expected, rel_tol=1e-9, abs_tol=CELL_TOLERANCE)
+
+
+def _compare_statements(wb, expected: rebuild.StatementCells, forecast: bool) -> list[str]:
+    """Every cell under the forecast headers, or under the quarters, against the rebuild.
+
+    Goes through the workbook's cells, so a number where there should be none is found too.
+    A NaN in expected means the source has a gap there and nothing can be compared.
+    """
+    out, seen = [], set()
+    for sheet in REPORTED_ROWS:
+        ws = wb[sheet]
+        labels = {r: str(ws.cell(r, 1).value or "").strip() for r in range(4, ws.max_row + 1)}
+        for header in ws[3]:
+            period = str(header.value)
+            if header.column == 1 or (period in FCST_YEARS) != forecast:
+                continue
+            for row, label in labels.items():
+                found, key = ws.cell(row, header.column).value, (sheet, label, period)
+                if key in expected:
+                    seen.add(key)
+                    want = expected[key]
+                    if not math.isnan(want) and _differs(found, want):
+                        out.append(f"{sheet} {label} {period} is {found}, should be {want:,.4f}")
+                elif is_number(found):
+                    out.append(f"{sheet} row {row} {period} is {found}, should be blank")
+    return out + [f"{' '.join(key)} is missing" for key in expected.keys() - seen]
+
+
+def _compare_sheet(ws, expected: rebuild.SheetCells) -> list[str]:
+    """Every number on a sheet against the rebuild, by address."""
+    out = [
+        f"{ws.title}!{ref} is {ws[ref].value}, should be {'n/a' if v is None else f'{v:,.4f}'}"
+        for (_, ref), v in expected.items()
+        if _differs(ws[ref].value, v)
+    ]
+    return out + [
+        f"{ws.title}!{c.coordinate} is {c.value}, should be blank"
+        for row in ws.iter_rows()
+        for c in row
+        if is_number(c.value) and (ws.title, c.coordinate) not in expected
+    ]
+
+
+def _actuals(wb, frames: dict[str, pd.DataFrame]) -> list[str]:
+    expected = rebuild.actual_cells(frames["IS"], frames["BS"], frames["CF"])
+    return _compare_statements(wb, expected, forecast=False)
+
+
+def _forecast(wb) -> list[str]:
+    a, (inc, bal, _) = _model_inputs(wb)
+    start = rebuild.Start.from_frames(inc, bal)
+    expected = rebuild.forecast_cells(a, start, rebuild.forecast(a, start))
+    return _compare_statements(wb, expected, forecast=True)
+
+
+def _valuation(wb) -> list[str]:
+    a, (inc, bal, _) = _model_inputs(wb)
+    start = rebuild.Start.from_frames(inc, bal)
+    steps = _steps(wb, "wacc_step", "growth_step")
+    expected = rebuild.valuation_cells(a, start, rebuild.forecast(a, start), **steps)
+    return _compare_sheet(wb["Valuation"], expected)
+
+
+def _sensitivity(wb) -> list[str]:
+    a, (inc, bal, _) = _model_inputs(wb)
+    start = rebuild.Start.from_frames(inc, bal)
+    steps = _steps(wb, "txn_step", "opex_step", "ni_step")
+    return _compare_sheet(wb["Sensitivity Analysis"], rebuild.sensitivity_cells(a, start, **steps))
+
+
+def _links(wb) -> list[str]:
+    """The actuals column on the Assumptions sheet, and the results on the Model Guide."""
+    a, (inc, bal, cash) = _model_inputs(wb)
+    ratios: Mapping[str, float] = rebuild.last_year_ratios(inc, bal, cash)
+    ws, out = wb["Assumptions"], []
+    for key, row in assumption_rows().items():
+        found = ws.cell(row, 3).value
+        if key in ratios and _differs(found, ratios[key]):
+            out.append(f"Assumptions!C{row} is {found}, should be {ratios[key]:,.4f}")
+        elif key not in ratios and found is not None:
+            out.append(f"Assumptions!C{row} is {found}, should be blank")
+
+    start = rebuild.Start.from_frames(inc, bal)
+    years = rebuild.forecast(a, start)
+    last = {"rev": inc.loc["Total Revenue", BASE_QUARTERS].sum()}
+    last["oi"] = last["rev"] - inc.loc["Operating Expenses", BASE_QUARTERS].sum()
+    last["ni"] = inc.loc["Net Income", BASE_QUARTERS].sum()
+    last["fcf"] = cash.loc["Free Cash Flow", BASE_QUARTERS].sum()
+    guide, val = wb["Model Guide"], wb["Valuation"]
+    for label, attr in (
+        ("Total Revenue", "rev"),
+        ("Operating Income", "oi"),
+        ("Net Income", "ni"),
+        ("Free Cash Flow *", "fcf"),
+    ):
+        row = row_of(guide, label)
+        for col, want in enumerate([last[attr], *(getattr(y, attr) for y in years)], start=2):
+            if _differs(guide.cell(row, col).value, want):
+                out.append(f"Model Guide {label}: {guide.cell(row, col).value}, not {want:,.1f}")
+    first = row_of(guide, "DCF, SBC added back (headline)")
+    for i, key in enumerate(("Sum DCF", "Sum DCF ex SBC", "Sum EBITDA", "Sum Revenue")):
+        if guide.cell(first + i, 2).value != val[f"B{VAL_ROW[key]}"].value:
+            out.append(f"Model Guide row {first + i} differs from Valuation!B{VAL_ROW[key]}")
     return out
 
 
@@ -501,62 +717,15 @@ def _equity_roll(wb) -> list[str]:
     return out
 
 
-def _valuation(wb) -> list[str]:
-    """Redo the DCF and exit maths from the statement sheets and compare."""
-    assume, inc, bs, cf, val = (
-        wb[s]
-        for s in ("Assumptions", "Income Statement", "Balance Sheet", "Cash Flow", "Valuation")
-    )
-    a = {k: number(assume, r, 2) for k, r in assumption_rows().items()}
-    last = FCST_YEARS[-1]
-    fcf = [value(cf, "Free Cash Flow", y) for y in FCST_YEARS]
-    sbc = [value(inc, "Stock-Based Compensation", y) for y in FCST_YEARS]
-    da, capex = (
-        value(cf, x, last) for x in ("Depreciation & Amortization", "Capital Expenditures")
-    )
-    net_debt = value(bs, "Corporate Debt", OPENING) - value(bs, "Cash & Cash Equivalents", OPENING)
-    wacc, growth, shares = a["wacc"], a["terminal_growth"], a["shares_diluted"]
-    periods = [i + 1 - 0.5 * a["mid_year"] for i in range(len(FCST_YEARS))]
-
-    def dcf(flows: list[float]) -> tuple[float, float]:
-        pv = sum(f / (1 + wacc) ** n for f, n in zip(flows, periods))
-        terminal = (flows[-1] - da + capex) * (1 + growth) / (wacc - growth)
-        return pv, terminal / (1 + wacc) ** periods[-1]
-
-    pv, pv_tv = dcf(fcf)
-    pv_cost, pv_tv_cost = dcf([f - s for f, s in zip(fcf, sbc)])
-    ebitda = value(inc, "Operating Income", last) + sbc[-1] + da
-    exit_factor = (1 + wacc) ** len(FCST_YEARS)
-    expected = {
-        "DCF, SBC added back (headline)": (pv + pv_tv - net_debt) / shares,
-        "DCF, SBC as a cost": (pv_cost + pv_tv_cost - net_debt) / shares,
-        "Exit EV / EBITDA": (ebitda * a["exit_ebitda_mult"] / exit_factor + pv - net_debt) / shares,
-        "Exit EV / Revenue": (
-            value(inc, "Total Revenue", last) * a["exit_rev_mult"] / exit_factor + pv - net_debt
-        )
-        / shares,
-    }
-    found = {label: number(val, row_of(val, label), 2) for label in expected}
-    out = [
-        f"{k} shows {found[k]:,.2f}, should be {v:,.2f}"
-        for k, v in expected.items()
-        if abs(found[k] - v) > PRICE_TOLERANCE
-    ]
-    share = number(val, row_of(val, "Terminal Value % of Enterprise Value"), 2)
-    if abs(share - pv_tv / (pv + pv_tv)) > 1e-4:
-        out.append(f"terminal value share shows {share:.1%}")
-    return out
-
-
 def _grid_center(wb) -> list[str]:
     ws = wb["Valuation"]
-    axis = VAL_ROW["grid_hdr"]
-    headline, center = number(ws, row_of(ws, "DCF Value per Share ($)"), 2), number(ws, axis + 3, 4)
-    return (
-        []
-        if abs(headline - center) <= PRICE_TOLERANCE
-        else [f"headline {headline:,.2f}, center {center:,.2f}"]
-    )
+    headline = ws.cell(row_of(ws, "DCF Value per Share ($)"), 2).value
+    center = ws.cell(VAL_ROW["grid_hdr"] + 3, 4).value
+    if headline == center == "n/a":
+        return []
+    if is_number(headline) and is_number(center) and abs(headline - center) <= PRICE_TOLERANCE:
+        return []
+    return [f"headline {headline}, center {center}"]
 
 
 def _sensitivity_centers(wb) -> list[str]:
@@ -614,12 +783,18 @@ def _sheet_checks(wb) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def validate(path: Path) -> bool:
-    """Run every check on a workbook. Returns True if all of them passed."""
+def validate(path: Path, need_csvs: bool = True) -> bool:
+    """Run every check on a workbook. Returns True if all of them passed.
+
+    need_csvs=False is for a workbook on its own: if data/ has no model CSVs, the checks
+    that need them are skipped with a message.
+    """
     results.clear()
     logger.info("%s Model Validator: %s", TICKER, path.name)
 
-    check_data(check_files(path))
+    frames = check_files(path, need_csvs)
+    if need_csvs or frames:
+        check_data(frames)
     if path.exists():
         flagged = []
         manifest = DATA_DIR / "manifest.json"
@@ -650,7 +825,7 @@ def validate(path: Path) -> bool:
                         exc,
                     )
             else:
-                check_values(calculated)
+                check_values(calculated, frames)
                 calculated.close()
 
     failed = [(name, detail) for ok, name, detail in results if not ok]
@@ -670,7 +845,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     target.add_argument("--scenario", choices=SCENARIOS, default="base")
     target.add_argument("--file", type=Path, help="path to a workbook")
     args = parser.parse_args(argv)
-    sys.exit(0 if validate(args.file or workbook_path(args.scenario)) else 1)
+    path = args.file or workbook_path(args.scenario)
+    sys.exit(0 if validate(path, need_csvs=args.file is None) else 1)
 
 
 if __name__ == "__main__":
