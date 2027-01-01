@@ -1,22 +1,8 @@
 """
-config.py — Shared layout constants for the HOOD three-statement Excel model.
+Folders, sheet names, and the row of every line in the workbook.
 
-This module serves as the single source of truth for all Excel row/column
-positions, sheet names, and directory paths used across the pipeline.
-
-Why this exists:
-    Centralising layout constants here prevents silent breakages when a row
-    is added to a sheet — every module that references row indices picks up
-    the change automatically instead of carrying its own hardcoded copy.
-
-Usage:
-    Import this module in build_excel_model.py, validate_model.py, and any
-    future scripts that need to reference Excel row/column positions or sheet
-    names.  Changes here propagate everywhere.
-
-See Also:
-    - build_excel_model.py: Consumes these constants to write forecast formulas.
-    - validate_model.py:    Consumes these constants to verify structural integrity.
+The builder writes to these rows, and the validator and the tests read from them. To
+move a line, change its number here.
 """
 
 import os
@@ -25,16 +11,13 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # Ticker
 # ---------------------------------------------------------------------------
-# Single source of truth for the company ticker used across the pipeline.
-# Change this value to run the pipeline for a different company.
+# The assumptions, scenarios, reported totals and revenue segments are all Robinhood's.
+# Changing this alone will not give you a model of another company.
 TICKER = "HOOD"
 
 # ---------------------------------------------------------------------------
 # Repo paths
 # ---------------------------------------------------------------------------
-# parents[1] navigates from config/ → Financial_Pipeline/ (the project root).
-# All data and output paths are derived from this anchor so the project stays
-# portable across machines and CI environments.
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # The tests point these two at a temp folder, so they never touch data/ or output/.
 DATA_DIR = Path(os.environ.get("HOOD_DATA_DIR", REPO_ROOT / "data"))
@@ -44,8 +27,7 @@ SAMPLE_DIR = REPO_ROOT / "data" / "sample"  # committed snapshot, see SOURCES.md
 # ---------------------------------------------------------------------------
 # Sheet names
 # ---------------------------------------------------------------------------
-# Canonical order of the seven sheets in the Excel workbook.
-# validate_model.py asserts all seven are present after each build.
+# In workbook order.
 EXPECTED_SHEETS = [
     "Assumptions",
     "Income Statement",
@@ -61,10 +43,9 @@ EXPECTED_SHEETS = [
 # ---------------------------------------------------------------------------
 # Excel columns are 1-based: A = 1, B = 2, etc.
 
-LABEL_COL = 1  # column A — row labels (line-item names)
-HIST_COL_START = 2  # column B — first historical period (oldest quarter)
+LABEL_COL = 1  # column A, row labels
+HIST_COL_START = 2  # column B, the oldest quarter
 
-# Forecast horizon — fixed 4-year forward projection window.
 NUM_FCST_COLS = 4
 FCST_YEARS = ["FY2026E", "FY2027E", "FY2028E", "FY2029E"]
 
@@ -75,9 +56,7 @@ LAST_ACTUAL_YEAR = int(FCST_YEARS[0][2:6]) - 1
 # ---------------------------------------------------------------------------
 # Income Statement row indices
 # ---------------------------------------------------------------------------
-# Maps human-readable labels to their 1-based row number on the
-# "Income Statement" worksheet.  Rows prefixed with "sep_" are visual
-# separators (thin borders); they hold no data.
+# Rows that start with "sep_" are grey rules and hold no data.
 
 IS_ROW: dict[str, int] = {
     "title": 1,
