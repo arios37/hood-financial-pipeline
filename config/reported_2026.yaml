@@ -1,0 +1,55 @@
+# The 2026 quarters Robinhood has reported so far, $ in millions. They are not in the model.
+# The "How it is tracking" table in the README compares them with the base case, and a test
+# works that table out again from this file.
+#
+# Sources (Robinhood investor relations, earnings releases, statements of operations):
+#   Q1: https://investors.robinhood.com/news-releases/news-release-details/robinhood-reports-first-quarter-2026-results
+#   Q2: https://investors.robinhood.com/news-releases/news-release-details/robinhood-reports-second-quarter-2026-results
+#   Q3: https://investors.robinhood.com/news-releases/news-release-details/robinhood-reports-third-quarter-2026-results
+#
+# nine_months is the nine-month column of the Q3 release. The quarters must add up to it.
+# Net income is before the share that belongs to non-controlling interests ($16M so far).
+
+Q1 2026:
+  Transaction-based Revenue: 623
+  Net Interest Revenue: 359
+  Other Revenue: 85
+  Total Revenue: 1067
+  Total Operating Expenses: 656
+  Stock-Based Compensation: 92
+  Other Income: 0
+  Tax Expense: 65
+  Net Income: 346
+
+Q2 2026:
+  Transaction-based Revenue: 776
+  Net Interest Revenue: 389
+  Other Revenue: 143
+  Total Revenue: 1308
+  Total Operating Expenses: 734
+  Stock-Based Compensation: 105
+  Other Income: 135
+  Tax Expense: 136
+  Net Income: 573
+
+Q3 2026:
+  Transaction-based Revenue: 867
+  Net Interest Revenue: 415
+  Other Revenue: 142
+  Total Revenue: 1424
+  Total Operating Expenses: 739
+  Stock-Based Compensation: 80
+  Other Income: -60
+  Tax Expense: 149
+  Net Income: 476
+
+nine_months:
+  Transaction-based Revenue: 2266
+  Net Interest Revenue: 1163
+  Other Revenue: 370
+  Total Revenue: 3799
+  Total Operating Expenses: 2129
+  Stock-Based Compensation: 277
+  Other Income: 75
+  Tax Expense: 350
+  Net Income: 1395

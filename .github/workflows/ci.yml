@@ -43,6 +43,9 @@ jobs:
       - name: Run tests
         run: pytest tests/ -v --tb=short
 
+      - name: Validate the committed workbook on its own
+        run: python -m src.validate_model --file sample/HOOD_Financial_Model.xlsx
+
       - name: Build and validate from the snapshot
         run: |
           python main.py --sample

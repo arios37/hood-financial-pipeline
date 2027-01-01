@@ -55,6 +55,17 @@ Every quarter: the three segments add up to total revenue, and revenue - operati
 + other income - tax = net income. The quarters of 2023, 2024 and 2025 add up to the
 full-year figures in `config/reported_annual.yaml`. The tests and the validator check this.
 
+## Numbers that are not in the CSVs
+
+| Number | Source |
+|---|---|
+| Share price on December 31, 2025: $113.10 | Close on two secondary sites that agree: [S] and [T]. I did not check it against Nasdaq's own record |
+| Interest on corporate cash, FY2025: $167M | Net interest revenue table, appendix page 38 of [R]: $49M, $46M, $39M and $33M for Q1 to Q4 |
+| Interest on credit facilities, FY2025: $32M | Adjusted EBITDA table in [D]. The quarters in [R] add up to the same number |
+| Adjusted EBITDA, FY2025: $2,522M, with a $9M unrealized gain taken out | Adjusted EBITDA table in [D] |
+| 2026 guide for Adjusted Operating Expenses and SBC: $2.6B to $2.725B | Outlook in [D]. Provision for credit losses in FY2025, $114M, is from the same release |
+| First nine months of 2026 | Statements of operations in [O], [P] and [Q], kept in `config/reported_2026.yaml` |
+
 ## Documents
 
 - [A] Q3 2022 release: https://investors.robinhood.com/static-files/97338820-6c42-40c4-ae43-188ee19fd4b1
@@ -71,3 +82,9 @@ full-year figures in `config/reported_annual.yaml`. The tests and the validator 
 - [L] Q2 2025 10-Q: https://investors.robinhood.com/static-files/57fce51b-b467-4f65-98f1-300d36c52d3d
 - [M] Q3 2025 10-Q: https://investors.robinhood.com/static-files/4352be12-0361-41cc-82a3-4e58b963bfc5
 - [N] Q1 2026 10-Q: https://investors.robinhood.com/static-files/981b25a2-29b9-48f5-8839-9273b2e353d9
+- [O] Q1 2026 release: https://investors.robinhood.com/news-releases/news-release-details/robinhood-reports-first-quarter-2026-results
+- [P] Q2 2026 release: https://investors.robinhood.com/news-releases/news-release-details/robinhood-reports-second-quarter-2026-results
+- [Q] Q3 2026 release: https://investors.robinhood.com/news-releases/news-release-details/robinhood-reports-third-quarter-2026-results
+- [R] Q3 2026 earnings presentation: https://investors.robinhood.com/static-files/fd90f575-5b4c-4cde-a16d-d114c920fb6a
+- [S] Quiver Quantitative, HOOD historical prices: https://www.quiverquant.com/stock/HOOD/historical-prices/
+- [T] Average Annual Return, HOOD in 2025: https://www.averageannualreturn.com/hood/2025.html
