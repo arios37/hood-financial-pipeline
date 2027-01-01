@@ -10,7 +10,7 @@ Checks a built workbook in four layers:
              where the layout says, and inputs are within bounds
   VALUES     the workbook is recalculated with LibreOffice and the numbers are checked:
              no error cells, the balance sheet balances, cash ties to the cash flow, the
-             DCF equals the centre of its grid, sensitivity centres equal the statements,
+             DCF equals the center of its grid, sensitivity centers equal the statements,
              and the historical quarters add up to the reported full years
 
 Rows and columns are found by their labels, so moving a row cannot make a check read the
@@ -98,7 +98,7 @@ EXPECTED_LABELS = {
 
 # Rows that hold text, a separator or nothing in the forecast columns.
 NOT_A_FORECAST_ROW = {"title", "unit_note", "col_headers", "margin_header", "check_header",
-                      "bridge_header", "credit_header", "note", "credit_note", "LTM Revenue"}
+                      "bridge_header", "credit_header", "note", "LTM Revenue"}
 
 PASS = "\033[32mPASS\033[0m"
 FAIL = "\033[31mFAIL\033[0m"
@@ -125,7 +125,7 @@ def row_of(ws, label: str) -> int:
     for (cell,) in ws.iter_rows(min_col=1, max_col=1):
         if isinstance(cell.value, str) and cell.value.strip() == label:
             return cell.row
-    raise KeyError(f"no row labelled '{label}' on {ws.title}")
+    raise KeyError(f"no row labeled '{label}' on {ws.title}")
 
 
 def col_of(ws, period: str, header_row: int = 3) -> int:
@@ -316,8 +316,8 @@ def check_values(wb) -> None:
         ("Balance Sheet cash = Cash Flow ending cash (±$1M)", _cash_tie),
         ("Equity grows by net income + SBC (±$1M)", _equity_roll),
         ("DCF and exit values match an independent calculation", _valuation),
-        ("Headline DCF = centre of the WACC x growth grid", _grid_centre),
-        ("Sensitivity centres = FCF, net income and revenue on the statements", _sensitivity_centres),
+        ("Headline DCF = center of the WACC x growth grid", _grid_center),
+        ("Sensitivity centers = FCF, net income and revenue on the statements", _sensitivity_centers),
         ("Historical quarters add up to the reported full years (±$1M)", _annual_ties),
         ("Every check on the Assumptions sheet passes", _sheet_checks),
     ):
@@ -417,22 +417,22 @@ def _valuation(wb) -> list[str]:
     return out
 
 
-def _grid_centre(wb) -> list[str]:
+def _grid_center(wb) -> list[str]:
     ws = wb["Valuation"]
     axis = VAL_ROW["grid_hdr"]
-    headline, centre = number(ws, row_of(ws, "DCF Value per Share ($)"), 2), number(ws, axis + 3, 4)
-    return ([] if abs(headline - centre) <= PRICE_TOLERANCE
-            else [f"headline {headline:,.2f}, centre {centre:,.2f}"])
+    headline, center = number(ws, row_of(ws, "DCF Value per Share ($)"), 2), number(ws, axis + 3, 4)
+    return ([] if abs(headline - center) <= PRICE_TOLERANCE
+            else [f"headline {headline:,.2f}, center {center:,.2f}"])
 
 
-def _sensitivity_centres(wb) -> list[str]:
+def _sensitivity_centers(wb) -> list[str]:
     ws, year = wb["Sensitivity Analysis"], FCST_YEARS[0]
     targets = {"FCF": value(wb["Cash Flow"], "Free Cash Flow", year),
                "Net Income": value(wb["Income Statement"], "Net Income", year),
                "Total Revenue": value(wb["Income Statement"], "Total Revenue", year)}
-    centres = {k: number(ws, row + 3, 4) for k, row in SENS_ROW.items()}
-    return [f"{k}: table {centres[k]:,.1f}, statement {v:,.1f}"
-            for k, v in targets.items() if abs(centres[k] - v) > 0.01]
+    centers = {k: number(ws, row + 3, 4) for k, row in SENS_ROW.items()}
+    return [f"{k}: table {centers[k]:,.1f}, statement {v:,.1f}"
+            for k, v in targets.items() if abs(centers[k] - v) > 0.01]
 
 
 def _annual_ties(wb) -> list[str]:

@@ -201,8 +201,8 @@ def test_shares_are_a_count_not_dollars(wb):
     assert "$" not in cell.number_format
 
 
-def test_axes_centre_on_the_assumption(wb):
-    """No typed-in axis values, so the centre follows the scenario."""
+def test_axes_center_on_the_assumption(wb):
+    """No typed-in axis values, so the center follows the scenario."""
     for sheet, rows in (("Valuation", [VAL_ROW["grid_hdr"]]),
                         ("Sensitivity Analysis", SENS_ROW.values())):
         for row in rows:

@@ -132,13 +132,12 @@ BS_ROW: dict[str, int] = {
     "Total Assets":    14,
     "Total LE":        15,
     "Check":           16,   # Assets - Liabilities - Equity, forecast years only
-    "note":            17,
-    "sep_credit":      19,
-    "credit_header":   20,
-    "EBITDA":          21,   # LTM Adjusted EBITDA (OI + SBC + D&A)
-    "Debt_EBITDA":     22,
-    "NetDebt_EBITDA":  23,
-    "credit_note":     24,
+    "sep_credit":      18,
+    "credit_header":   19,
+    "EBITDA":          20,   # LTM Adjusted EBITDA (OI + SBC + D&A)
+    "Debt_EBITDA":     21,
+    "NetDebt_EBITDA":  22,
+    "note":            24,
 }
 
 # ---------------------------------------------------------------------------
@@ -159,7 +158,7 @@ CF_ROW: dict[str, int] = {
     "Net Borrowing": 14,    # change in corporate debt
     "End Cash":      15,    # beginning + FCF + net borrowing
     "Bridge Check":  16,    # Balance Sheet cash less ending cash; 0 in forecast
-    "note":          17,
+    "note":          18,
 }
 
 # ---------------------------------------------------------------------------

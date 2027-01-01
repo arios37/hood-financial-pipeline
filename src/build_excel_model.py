@@ -47,6 +47,7 @@ import json
 import logging
 import os
 import sys
+import textwrap
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -305,9 +306,10 @@ def _separator(ws, row: int, last_col: int) -> None:
 
 
 def _footnotes(ws, row: int, notes: list[str]) -> None:
-    """Write italic notes, one per row."""
-    for i, text in enumerate(notes):
-        style_cell(ws.cell(row=row + i, column=1), text, font=FONT_NOTE)
+    """Write italic notes, wrapped over as many rows as they need."""
+    lines = [line for text in notes for line in textwrap.wrap(text, 135)]
+    for i, line in enumerate(lines):
+        style_cell(ws.cell(row=row + i, column=1), line, font=FONT_NOTE)
 
 
 def _flag_notes(flags: Flags, kind: str) -> list[str]:
@@ -499,11 +501,11 @@ def build_assumptions(ws, lay: Layout, spec: list, scenario: str) -> tuple[dict[
     Returns (cell_refs, next_row): cell_refs maps each key to its absolute cell
     reference, next_row is where the integrity checks go.
     """
-    for letter, width in (("A", 52), ("B", 15), ("C", 15), ("D", 84)):
+    for letter, width in (("A", 52), ("B", 15), ("C", 15), ("D", 74)):
         ws.column_dimensions[letter].width = width
 
     _apply_title_row(ws, f"{TICKER} Financial Model: Assumptions", 4)
-    style_cell(ws["A2"], f"Scenario: {scenario}.  Blue cells are inputs.  $ in millions unless noted.",
+    style_cell(ws["A2"], f"Scenario: {scenario}.  Yellow cells are inputs.  $ in millions unless noted.",
                font=FONT_NOTE)
     for ci, label in enumerate(["Driver", "Value", f"FY{LAST_ACTUAL_YEAR} actual", "Note"], start=1):
         style_cell(ws.cell(row=3, column=ci), label, font=FONT_HDR, fill=FILL_HEADER,
@@ -797,12 +799,6 @@ def build_balance_sheet(
     first, last = lay.bal[FCST_YEARS[0]], lay.bal[FCST_YEARS[-1]]
     _pass_fail_format(ws, f"{first}{R['Check']}:{last}{R['Check']}", f"{first}{R['Check']}")
 
-    _footnotes(ws, R["note"], [
-        "Net Other Assets is everything else on the reported balance sheet, net: segregated cash, user "
-        "receivables, securities borrowed and fixed assets, less user payables and other liabilities. "
-        "It is a residual in actuals. In the forecast it moves only with capex - D&A.",
-    ])
-
     # ---- Credit metrics on trailing-twelve-month EBITDA ----
     _separator(ws, R["sep_credit"], total_cols)
     _section_header(ws, R["credit_header"], "Credit Metrics", total_cols)
@@ -827,7 +823,10 @@ def build_balance_sheet(
         write(ws, f"{L}{R['NetDebt_EBITDA']}",
               f"=({L}{R['Corporate Debt']}-{L}{R['Cash']})/{L}{R['EBITDA']}", num_format=NUM_MULT)
 
-    _footnotes(ws, R["credit_note"], [
+    _footnotes(ws, R["note"], [
+        "Net Other Assets is everything else on the reported balance sheet, net: segregated cash, user "
+        "receivables, securities borrowed and fixed assets, less user payables and other liabilities. "
+        "It is a residual in actuals. In the forecast it moves only with capex - D&A.",
         "Adj. EBITDA = operating income + SBC + D&A. Actuals use four quarters, so they compare with the "
         "annual forecast. Blank where fewer than four quarters of D&A are in the data.",
         "Corporate Debt is the Credit Card Funding Trust balance. There were no borrowings on the revolving "
@@ -1070,13 +1069,12 @@ def build_valuation(ws, cell_refs: dict[str, str], lay: Layout) -> None:
         _row_label(ws, R[key], label)
         put(f"B{R[key]}", source, bold=True, num_format=NUM_EPS)
     _footnotes(ws, R["note"], [
-        "Share count is held at the Q4 2025 diluted average. New shares from SBC are not modelled, which is "
-        "another reason the SBC-as-a-cost figure is the stricter one."])
+        "The share count is held at the Q4 2025 diluted average. New shares from SBC are not modeled."])
 
     # ---- Section 4: WACC x terminal growth ----
     _section_header(ws, R["sec_grid"], "4. DCF Value per Share: WACC x Terminal Growth (SBC added back)", last_col)
     _footnotes(ws, R["grid_note"], [
-        "The centre cell is the model's own case and equals the headline DCF. Axis steps are the blue cells."])
+        "The center cell is the model's own case and equals the headline DCF. Axis steps are the yellow cells."])
     step_row, axis_row = R["grid_hdr"] - 1, R["grid_hdr"]
     _row_label(ws, step_row, "  Axis steps: WACC, terminal growth")
     for L, step in (("B", 0.01), ("C", 0.005)):
@@ -1106,7 +1104,7 @@ def _step_cell(ws, ref: str, step: float) -> None:
 
 def _write_axes(ws, axis_row: int, corner: str, row_base: str, row_step: str,
                 col_base: str, col_step: str) -> None:
-    """Write both axes of a 5x5 table as base +/- steps, so the centre is always the model's case."""
+    """Write both axes of a 5x5 table as base +/- steps, so the center is always the model's case."""
     style_cell(ws.cell(row=axis_row, column=1), corner, font=FONT_HDR, fill=FILL_HEADER,
                alignment=Alignment(horizontal="center"))
     for i, offset in enumerate((-2, -1, 0, 1, 2)):
@@ -1120,13 +1118,13 @@ def _write_axes(ws, axis_row: int, corner: str, row_base: str, row_step: str,
 
 
 def _finish_table(ws, axis_row: int) -> None:
-    """Colour scale over the 5x5 body, and a box around the centre cell."""
+    """Color scale over the 5x5 body, and a box around the center cell."""
     ws.conditional_formatting.add(f"B{axis_row + 1}:F{axis_row + 5}", ColorScaleRule(
         start_type="min", start_color="FFC7CE", mid_type="percentile", mid_value=50,
         mid_color="FFEB9C", end_type="max", end_color="C6EFCE"))
-    centre = ws.cell(row=axis_row + 3, column=4)
-    centre.font = FONT_BOLD
-    centre.border = Border(top=_THICK, bottom=_THICK, left=_THICK, right=_THICK)
+    center = ws.cell(row=axis_row + 3, column=4)
+    center.font = FONT_BOLD
+    center.border = Border(top=_THICK, bottom=_THICK, left=_THICK, right=_THICK)
 
 
 def build_sensitivity(ws, cell_refs: dict[str, str], lay: Layout) -> None:
@@ -1136,15 +1134,15 @@ def build_sensitivity(ws, cell_refs: dict[str, str], lay: Layout) -> None:
       2. Net income     transaction growth x OpEx %
       3. Total revenue  net interest growth x transaction growth
 
-    Each axis is the scenario's own assumption +/- steps, so the boxed centre cell
+    Each axis is the scenario's own assumption +/- steps, so the boxed center cell
     equals the statement sheets in every scenario. Table 1 includes working capital.
     """
     year1 = FCST_YEARS[0]
-    for letter, width in zip("ABCDEF", (38, 15, 15, 15, 15, 15)):
+    for letter, width in zip("ABCDEF", (50, 15, 15, 15, 15, 15)):
         ws.column_dimensions[letter].width = width
 
     _apply_title_row(ws, f"{TICKER} Sensitivity Analysis, {year1}", 6)
-    style_cell(ws["A2"], "$ in millions. The boxed centre cell is the model's own case. "
+    style_cell(ws["A2"], "$ in millions. The boxed center cell is the model's own case. "
                          "Everything not on an axis stays at its assumption.", font=FONT_NOTE)
     style_cell(ws["A3"], "Axis steps: transaction growth, OpEx %, net interest growth", font=FONT_NOTE)
     for ref, step in (("B3", 0.10), ("C3", 0.05), ("D3", 0.10)):
@@ -1233,9 +1231,9 @@ def build_checks_section(ws, start_row: int, lay: Layout) -> None:
         (f"FY{LAST_ACTUAL_YEAR} segments add up to reported total revenue",
          worst([f"{lay.is_ref(q, 'Total Revenue')}-{lay.is_ref(q, 'Txn Revenue')}"
                 f"-{lay.is_ref(q, 'NI Revenue')}-{lay.is_ref(q, 'Other Revenue')}" for q in BASE_QUARTERS])),
-        ("Headline DCF = centre of the WACC x growth grid",
+        ("Headline DCF = center of the WACC x growth grid",
          f"=ABS(Valuation!B{VAL_ROW['Price']}-Valuation!D{grid})"),
-        ("Sensitivity centres = FCF, net income and revenue on the statements",
+        ("Sensitivity centers = FCF, net income and revenue on the statements",
          worst([f"{sens['FCF']}-{lay.cf_ref(year1, 'FCF')}",
                 f"{sens['Net Income']}-{lay.is_ref(year1, 'Net Income')}",
                 f"{sens['Total Revenue']}-{lay.is_ref(year1, 'Total Revenue')}"])),
@@ -1314,7 +1312,7 @@ def build_model_guide(ws, cell_refs: dict[str, str], lay: Layout) -> None:
     _section_header(ws, row, "Limitations", 6)
     for text in (
         "Growth rates, margins, WACC and multiples are judgment. They are not guidance or consensus.",
-        "The share count is static. Dilution from SBC, buybacks and dividends are not modelled.",
+        "The share count is static. Dilution from SBC, buybacks and dividends are not modeled.",
         "The terminal value is most of the DCF. See its share on the Valuation sheet.",
         "Tax is a flat 21% with no credit for net operating losses.",
         "Securities loaned and customer balances are held flat. Net interest revenue is not tied to them.",

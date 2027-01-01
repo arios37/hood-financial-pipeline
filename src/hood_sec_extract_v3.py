@@ -109,7 +109,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 #   export SEC_USER_AGENT="Your Name your@email.com"
 USER_AGENT = os.environ.get(
     "SEC_USER_AGENT",
-    "HOOD-Financial-Pipeline github.com/angel-rios/hood-financial-pipeline",
+    "HOOD-Financial-Pipeline github.com/arios37/hood-financial-pipeline",
 )
 HEADERS_JSON = {
     "User-Agent": USER_AGENT,

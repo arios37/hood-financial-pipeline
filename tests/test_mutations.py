@@ -121,6 +121,16 @@ def test_validator_catches(built, soffice, tmp_path, mutate):
     assert run(mutate, built["base"], tmp_path), f"{mutate.__name__} was not caught"
 
 
+def test_a_user_can_change_inputs_and_still_pass(built, soffice, tmp_path):
+    """Loss-making years with a high cash floor: no tax, and debt has to be drawn."""
+    def stress(wb):
+        rows = assumption_rows()
+        for key, v in (("opex_pct_y1", 1.0), ("opex_pct_y2", 1.0), ("min_cash", 5000.0),
+                       ("mid_year", 0.0)):
+            wb["Assumptions"].cell(rows[key], 2).value = v
+    assert run(stress, built["base"], tmp_path) == []
+
+
 if __name__ == "__main__":
     import contextlib
     import io
