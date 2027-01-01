@@ -1,88 +1,48 @@
 """
 Core pipeline orchestration.
 
-Sequences the four stages of the HOOD financial pipeline:
-  1. Extract   — Pull SEC EDGAR filings and write raw XBRL CSVs to data/.
-  2. Transform — Clean raw CSVs into model-ready time-series format.
-  3. Build     — Generate the seven-sheet Excel financial model.
-  4. Validate  — Run 27 integrity checks on the output workbook and CSVs.
+  1. Extract    pull SEC EDGAR filings and write raw CSVs to data/
+  2. Transform  clean the raw CSVs into model-ready quarterly statements
+  3. Build      write the seven-sheet Excel model
+  4. Validate   check the workbook's structure and its recalculated numbers
 
-Why this exists:
-    Decouples the execution order from main.py's CLI layer so that other
-    entry points (tests, notebooks, CI scripts) can call ``run_pipeline()``
-    directly without parsing command-line arguments.
-
-See Also:
-    - main.py:  CLI wrapper that parses ``--skip-extract`` and calls this module.
-    - Makefile: Provides individual ``make extract``, ``make transform``, etc. targets.
+main.py is the command line around this. Tests call run_pipeline() directly.
 """
 
 from __future__ import annotations
 
 import logging
-import sys
 
-from src.build_excel_model import main as build_model
+from config import DATA_DIR, SAMPLE_DIR
+from src.build_excel_model import build
 from src.hood_data_transform import main as transform
-
-# -- Stage imports --
-# Each stage exposes a ``main()`` function that can be called standalone.
-# We alias them here for readability within the orchestration loop.
 from src.hood_sec_extract_v3 import main as extract
-from src.validate_model import main as validate
+from src.validate_model import validate
 
 logger = logging.getLogger(__name__)
 
 
-def run_pipeline(skip_extract: bool = False) -> None:
-    """Execute the full financial data pipeline.
-
-    Runs each stage in order and propagates failures immediately so that
-    downstream stages don't operate on stale or corrupt data.
+def run_pipeline(
+    skip_extract: bool = False, sample: bool = False, scenario: str = "base"
+) -> None:
+    """Run the pipeline and stop at the first stage that fails.
 
     Args:
-        skip_extract: If True, skip the SEC extraction step and start
-                      from the transform stage.  Useful when raw CSVs
-                      are already present in data/ (e.g. during local
-                      development or CI integration tests).
+        skip_extract: Use the raw CSVs already in data/ instead of calling SEC EDGAR.
+        sample: Use the committed snapshot in data/sample/. Needs no network.
+        scenario: bull, base or bear.
 
     Raises:
-        SystemExit: Re-raised from any stage that exits with a non-zero code.
-        Exception:  Re-raised from any stage that throws an unhandled error.
+        RuntimeError: If the workbook fails validation.
     """
-    # -- Build the ordered list of pipeline stages --
-    steps: list[tuple[str, callable]] = []
-
-    if not skip_extract:
-        steps.append(("Extract SEC data", extract))
-
-    steps.extend([
-        ("Transform data", transform),
-        ("Build Excel model", build_model),
-        ("Validate model", validate),
-    ])
-
-    # -- Isolate sys.argv --
-    # Several stages use argparse internally.  Without this guard,
-    # flags meant for main.py (e.g. --skip-extract) would cause argparse
-    # errors inside individual scripts like build_excel_model.py.
-    saved_argv = sys.argv
-    sys.argv = [sys.argv[0]]
-
-    # -- Execute each stage sequentially --
-    for name, step_fn in steps:
-        logger.info("── %s ──", name)
-        try:
-            step_fn()
-        except SystemExit as exc:
-            # Non-zero exit means the stage intentionally signalled failure
-            if exc.code and exc.code != 0:
-                logger.error("%s failed (exit %s).", name, exc.code)
-                sys.exit(exc.code)
-        except Exception:
-            logger.exception("%s failed.", name)
-            raise
-
-    # -- Restore original argv and report success --
-    sys.argv = saved_argv
-    logger.info("Pipeline complete.")
+    if not (skip_extract or sample):
+        logger.info("── Extract SEC data ──")
+        extract([])
+    logger.info("── Transform data ──")
+    transform(SAMPLE_DIR if sample else DATA_DIR)
+    logger.info("── Build Excel model ──")
+    path = build(scenario)
+    logger.info("── Validate model ──")
+    if not validate(path):
+        raise RuntimeError(f"{path.name} failed validation. See the checks above.")
+    logger.info("Workbook: %s", path)

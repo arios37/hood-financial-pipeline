@@ -100,7 +100,7 @@ logger = logging.getLogger(__name__)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config import DATA_DIR, REPO_ROOT, TICKER
 
-DATA_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # SEC API HTTP Configuration
