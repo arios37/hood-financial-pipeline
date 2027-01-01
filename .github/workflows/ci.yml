@@ -12,6 +12,9 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
+    env:
+      # A missing LibreOffice fails the run instead of skipping the value checks.
+      REQUIRE_RECALC: "1"
 
     steps:
       - uses: actions/checkout@v4
@@ -21,16 +24,25 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Install LibreOffice Calc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-calc
+
       - name: Install dependencies
         run: pip install -r requirements.txt
 
       - name: Lint with ruff
-        run: ruff check src/ tests/ config/
+        run: ruff check .
 
       - name: Type check with mypy
-        run: mypy src/ --ignore-missing-imports
-        continue-on-error: true
+        run: mypy
 
-      - name: Run unit tests
-        run: pytest tests/ -v --tb=short -k "not integration"
-        continue-on-error: true
+      - name: Run tests
+        run: pytest tests/ -v --tb=short
+
+      - name: Build and validate from the snapshot
+        run: |
+          python main.py --sample
+          python main.py --sample --scenario bull
+          python main.py --sample --scenario bear

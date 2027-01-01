@@ -1,23 +1,28 @@
 PYTHON   := python3
 TICKER   := HOOD
 QUARTERS := 10
+SCENARIO := base
 
-.PHONY: build extract transform model test validate clean clean-all help
+.PHONY: help sample build extract transform model validate test clean clean-all
 
-# Default target
 help:
 	@echo "Usage:"
-	@echo "  make build      Run full pipeline: extract, transform, model"
+	@echo "  make sample     Build and validate from data/sample/ (no network)"
+	@echo "  make build      Live run: extract, transform, model, validate"
 	@echo "  make extract    Pull SEC filings and write raw CSVs to data/"
 	@echo "  make transform  Clean raw CSVs and write model-ready CSVs to data/"
-	@echo "  make model      Build HOOD_Financial_Model.xlsx from model CSVs"
-	@echo "  make validate   Run model integrity checks (exit 1 on failure)"
-	@echo "  make clean      Remove generated data/output files"
+	@echo "  make model      Build the workbook from the model-ready CSVs"
+	@echo "  make validate   Check the workbook (exit 1 on failure)"
+	@echo "  make test       Run the test suite"
+	@echo "  make clean      Remove generated data and output files"
+	@echo ""
+	@echo "Add SCENARIO=bull or SCENARIO=bear to sample, build, model or validate."
 
-# Full pipeline
-build: extract transform model
+sample:
+	$(PYTHON) main.py --sample --scenario $(SCENARIO)
 
-# Individual steps
+build: extract transform model validate
+
 extract:
 	$(PYTHON) -m src.hood_sec_extract_v3 --ticker $(TICKER) --quarters $(QUARTERS)
 
@@ -25,15 +30,14 @@ transform:
 	$(PYTHON) -m src.hood_data_transform
 
 model:
-	$(PYTHON) -m src.build_excel_model
+	$(PYTHON) -m src.build_excel_model --scenario $(SCENARIO)
+
+validate:
+	$(PYTHON) -m src.validate_model --scenario $(SCENARIO)
 
 test:
 	$(PYTHON) -m pytest tests/ -v
 
-validate:
-	$(PYTHON) -m src.validate_model
-
-# Cleanup
 clean:
 	rm -f data/HOOD_*.csv
 	rm -f data/model_*.csv
