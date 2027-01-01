@@ -20,8 +20,7 @@ target-version = "py311"
 select = ["E", "F", "W", "I"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/build_excel_model.py" = ["E501", "E702", "E402", "E741"]
-"src/hood_sec_extract_v3.py" = ["E501", "E702", "E402"]
-"src/validate_model.py" = ["E501", "E402"]
+# E402: these put the repo root on sys.path first, so they also run as plain scripts.
+"src/build_excel_model.py" = ["E402", "E501"]
+"src/hood_sec_extract_v3.py" = ["E402"]
 "src/hood_data_transform.py" = ["E402"]
-"tests/*" = ["E501"]

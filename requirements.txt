@@ -11,4 +11,4 @@ pytest-cov>=4.0.0
 
 # Dev
 mypy>=1.0
-ruff>=0.4
+ruff==0.17.8
