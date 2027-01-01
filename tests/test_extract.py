@@ -218,3 +218,56 @@ def test_companyfacts_pipeline_wiring(monkeypatch):
     assert bs.loc["Securities Loaned", q4] == 800
     assert bs.loc["Corporate Debt", q4] == 4
     assert "Cost of Revenue" not in inc.index
+
+
+# -- Revenue segments from the filing's workbook ----------------------------
+
+
+def revenue_note(path):
+    """A small copy of the revenue note's layout, in $ millions."""
+    rows = [
+        ["Transaction-based revenues", None],
+        ["Total transaction-based revenues", 730],
+        ["Net interest revenues", None],
+        ["Total net interest revenues", 456],
+        ["Other revenues", None],
+        ["Total other revenues", 88],
+        ["Total net revenues", 1274],
+    ]
+    pd.DataFrame(rows).to_excel(
+        path, sheet_name="REVENUES - Schedule of Revenue", header=False, index=False
+    )
+
+
+def test_segments_are_read_from_a_downloaded_workbook(monkeypatch, tmp_path):
+    downloads = []
+
+    def download(url, out_path):
+        downloads.append(url)
+        revenue_note(out_path)
+
+    monkeypatch.setattr(x, "list_accession_files", lambda cik, accn: ["Financial_Report.xlsx"])
+    monkeypatch.setattr(x, "download_file", download)
+    for _ in range(2):  # the second call reuses the file
+        assert x.extract_revenue_segments("1-2-3", out_dir=str(tmp_path), cik10="1") == {
+            "Transaction-based Revenue": 730e6,
+            "Net Interest Revenue": 456e6,
+            "Other Revenue": 88e6,
+        }
+    assert len(downloads) == 1
+
+
+def test_segments_fall_back_to_the_html_page(monkeypatch, tmp_path):
+    def no_workbook(url):
+        raise RuntimeError("Failed GET JSON")
+
+    page = (
+        "<td>Total transaction-based revenues</td><td>$ 730</td>"
+        "<td>Total net interest revenues</td><td>456</td>"
+        "<td>Total net revenues</td><td>1,274</td>"
+    )
+    monkeypatch.setattr(x, "get_json", no_workbook)
+    monkeypatch.setattr(x, "_find_revenue_disagg_htm_url", lambda cik, accn: "page")
+    monkeypatch.setattr(x, "get_text", lambda url: page)
+    got = x.extract_revenue_segments("1-2-3", out_dir=str(tmp_path), cik10="1")
+    assert list(got.values()) == [730e6, 456e6, 88e6]

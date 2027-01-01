@@ -1,78 +1,24 @@
 """
-SEC EDGAR Automated Financial Data Extraction (HOOD FP&A Pipeline)
+Pulls Robinhood's (HOOD) filings from SEC EDGAR and writes raw statement CSVs.
 
-WHAT IT DOES
-This end-to-end SEC automation script orchestrates financial statement and XBRL
-fact extraction for building FP&A models. It combines two extraction paths:
-  1. Parsed financial statements from 10-Q XLSX workbooks or FilingSummary HTML
-  2. XBRL CompanyFacts for GAAP-normalized time series and derived metrics
+  1. Finds the company's most recent 10-Q filings.
+  2. Reads the SEC's CompanyFacts data, which holds every XBRL number in every 10-Q and
+     10-K. Balances are taken as filed. Year-to-date cash flow items are differenced into
+     quarters. Q4 is the 10-K full year less Q1 to Q3.
+  3. Reads the three revenue segments from the revenue note of each 10-Q, because XBRL
+     does not tag them separately. Q4 has no 10-Q, so its segments stay blank here.
 
-WHY IT EXISTS
-10-Q filings contain financial statements in both XLSX (Financial_Report.xlsx)
-and HTML (embedded in FilingSummary.xml). Direct statement parsing captures
-footnote details and precise line items. Complementing with CompanyFacts XBRL
-data provides standardized, audit-quality facts and enables gap-filling
-(e.g., Q4 derivation from 10-K annual data, YTD→quarterly conversion).
+OUTPUTS (data/), in US dollars, one column per period end, newest first. N is the
+--quarters value, and the transform reads the 10Q files.
+  {TICKER}_companyfacts_IS_{N}Q.csv     income statement
+  {TICKER}_companyfacts_BS_{N}Q.csv     balance sheet
+  {TICKER}_companyfacts_CF_{N}Q.csv     cash flow
+  {TICKER}_companyfacts_tag_report.csv  which XBRL tag each line came from
 
-CORE PIPELINE STEPS
-1. Ticker → CIK: Resolves ticker symbol to SEC CIK identifier via official SEC APIs,
-   with fallback to manual mapping for edge cases.
-2. 10-Q Accessions: Retrieves the N most recent 10-Q accession numbers and report dates
-   from the SEC Submissions API.
-3. Statement Extraction (run_statement_pipeline):
-   - Attempts XLSX parse (Financial_Report.xlsx) for each accession
-   - Falls back to FilingSummary.xml HTML statement pages on parse failure
-   - Extracts three core statements (Income Statement, Balance Sheet, Cash Flow)
-   - Uses regex pattern matching to find specific line items (revenue, OpEx, debt, etc.)
-   - Outputs raw CSV with one row per accession
-4. CompanyFacts Extraction (run_companyfacts_pipeline):
-   - Fetches CompanyFacts JSON from SEC's XBRL API for all filings
-   - Extracts quarterly time series for each XBRL concept (tag)
-   - Handles YTD→quarterly conversion (common in 10-Q filings)
-   - Derives Q4 from 10-K annual less (Q1+Q2+Q3)
-   - Extracts revenue segments from XLSX note schedules
-   - Keeps securities loaned and corporate debt as separate rows
-   - Outputs wide-format CSV (one row per line item, columns per quarter)
-
-OUTPUTS (in current working directory / data/)
-Statement-parsed CSVs (one accession per row):
-  - {TICKER}_stmt_IS_{N}Q.csv   (Income Statement)
-  - {TICKER}_stmt_BS_{N}Q.csv   (Balance Sheet)
-  - {TICKER}_stmt_CF_{N}Q.csv   (Cash Flow)
-CompanyFacts CSVs (wide format, one line per row, cols per quarter):
-  - {TICKER}_companyfacts_IS_{N}Q.csv   (Income Statement with Q4 derived)
-  - {TICKER}_companyfacts_BS_{N}Q.csv   (Balance Sheet, 10-Q and 10-K dates)
-  - {TICKER}_companyfacts_CF_{N}Q.csv   (Cash Flow with CFO/Capex converted to Q)
-  - {TICKER}_companyfacts_tag_report.csv (XBRL tag resolution audit trail)
-
-LINE ITEMS EXTRACTED
-Income Statement:
-  - Transaction-based revenue, Net interest revenue, Other revenue, Total revenue
-  - Operating expenses, Stock-based compensation, Net income
-Balance Sheet:
-  - Cash & equivalents, Restricted cash, Receivables, Payables
-  - Securities loaned, Corporate debt, Total Equity
-  - Assets under custody (often not in statements; may be blank)
-Cash Flow:
-  - Net income, Stock-based compensation (YTD→Q converted)
-  - Change in working capital, Capex (YTD→Q converted), CFO, Free Cash Flow
-
-DEPENDENCIES
-Install with: pip install pandas requests openpyxl lxml
+Securities loaned (customer collateral) and corporate debt are separate rows.
 
 RUN
   python -m src.hood_sec_extract_v3 --ticker HOOD --quarters 10
-
-EXAMPLE
-  python -m src.hood_sec_extract_v3 --ticker HOOD --quarters 20
-  → Outputs HOOD_{stmt,companyfacts}_*.csv with 20 quarters of data
-
-NOTES
-- Assets under custody often appears in MD&A or supplementary schedules, not
-  core financial statements. The script may produce None/NaN for this item.
-- "Other revenue" regex is deliberately generic (r"\bother\b"); tighten to the
-  exact statement label if it captures unwanted other income/OCI items.
-- Securities loaned (customer collateral) and corporate debt are separate rows.
 """
 
 from __future__ import annotations
@@ -83,18 +29,18 @@ import os
 import re
 import sys
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import pandas as pd
 import requests
-from lxml import etree
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Module Configuration: Paths & HTTP Settings
+# Paths and HTTP settings
 # ---------------------------------------------------------------------------
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -103,9 +49,7 @@ from config import DATA_DIR, REPO_ROOT, TICKER
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
-# SEC API HTTP Configuration
-# (User-Agent required per SEC EDGAR robots.txt; identifies script + contact)
-# Set SEC_USER_AGENT env variable with your name and email, e.g.:
+# The SEC asks every script to say who is calling. Set this to your name and email:
 #   export SEC_USER_AGENT="Your Name your@email.com"
 USER_AGENT = os.environ.get(
     "SEC_USER_AGENT",
@@ -124,9 +68,19 @@ HEADERS_BYTES = {
 TIMEOUT_S = 45
 PAUSE_S = 0.35
 
+# What a download can raise. The get_ helpers raise RuntimeError once they run out of tries.
+FETCH_ERRORS = (
+    requests.exceptions.RequestException,
+    RuntimeError,
+    OSError,
+    ValueError,
+    KeyError,
+    zipfile.BadZipFile,
+)
+
 
 # ---------------------------------------------------------------------------
-# HTTP Request Helpers (with retry & rate-limiting)
+# HTTP requests, with retries
 # ---------------------------------------------------------------------------
 
 
@@ -136,14 +90,7 @@ def _retry_sleep(attempt: int) -> None:
 
 
 def get_json(url: str) -> dict:
-    """Fetch url and return its body parsed as JSON.
-
-    Retries up to six times with exponential back-off on 429/503 responses or
-    transient request errors; raises RuntimeError if all attempts fail.
-
-    This function respects SEC API rate limits (429 Too Many Requests) and
-    server errors (503 Service Unavailable) by waiting before retry.
-    """
+    """GET a URL and parse the body as JSON, with retries."""
     last_err = None
     for attempt in range(1, 7):
         try:
@@ -161,13 +108,7 @@ def get_json(url: str) -> dict:
 
 
 def get_text(url: str) -> str:
-    """Fetch url and return the response body decoded as a string.
-
-    Uses the same retry/back-off strategy as get_json but returns r.text
-    instead of parsed JSON; raises RuntimeError if all six attempts fail.
-
-    Used for HTML and XML content (FilingSummary.xml, statement HTML pages).
-    """
+    """GET a URL and return the body as text, with retries."""
     last_err = None
     for attempt in range(1, 7):
         try:
@@ -185,11 +126,7 @@ def get_text(url: str) -> str:
 
 
 def get_bytes(url: str) -> bytes:
-    """Fetch url and return the raw response body as bytes.
-
-    Useful for binary resources such as Excel workbooks; applies the same
-    retry/back-off logic as get_json and raises RuntimeError after six failures.
-    """
+    """GET a URL and return the raw body, with retries."""
     last_err = None
     for attempt in range(1, 7):
         try:
@@ -207,7 +144,7 @@ def get_bytes(url: str) -> bytes:
 
 
 def download_file(url: str, out_path: str) -> None:
-    """Download a file from url and save to out_path with directory creation."""
+    """Save a URL to out_path, creating the folder if needed."""
     data = get_bytes(url)
     dirname = os.path.dirname(out_path)
     if dirname:
@@ -217,33 +154,15 @@ def download_file(url: str, out_path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Ticker-to-CIK Resolution
+# Finding the filings
 # ---------------------------------------------------------------------------
 
 
 def get_cik_from_ticker(ticker: str) -> str:
-    """Resolve a stock ticker symbol to its SEC CIK identifier.
+    """Return the 10-digit SEC company number (CIK) for a ticker.
 
-    Attempts official SEC API endpoints:
-      1. company_tickers_exchange.json (preferred, includes exchange info)
-      2. company_tickers.json (fallback)
-
-    Falls back to a hardcoded manual map for tickers not in official APIs.
-
-    Args
-    ----
-    ticker : str
-        Stock symbol (e.g., "HOOD"). Case-insensitive.
-
-    Returns
-    -------
-    str
-        10-digit zero-padded CIK (e.g., "0001783879" for HOOD).
-
-    Raises
-    ------
-    ValueError
-        If CIK cannot be resolved from API or manual map.
+    Looks in the two ticker files the SEC publishes, then in the manual map.
+    Raises ValueError if the ticker is in neither.
     """
     t = ticker.upper().strip()
 
@@ -280,32 +199,10 @@ def get_cik_from_ticker(ticker: str) -> str:
     raise ValueError(f"Could not resolve CIK for ticker '{t}'. Add it to manual map.")
 
 
-# ---------------------------------------------------------------------------
-# SEC Submissions API: Recent 10-Q Filings
-# ---------------------------------------------------------------------------
-
-
 def get_last_10q_accessions(cik10: str, n: int) -> List[Tuple[str, str]]:
-    """Retrieve the N most recent 10-Q accession numbers and report dates.
+    """Return the n most recent 10-Q filings as (accession number, report date), newest first.
 
-    Args
-    ----
-    cik10 : str
-        10-digit zero-padded CIK.
-    n : int
-        Number of recent 10-Q filings to retrieve.
-
-    Returns
-    -------
-    List[Tuple[str, str]]
-        List of (accession_number, report_date) tuples, ordered most-recent-first.
-        accession_number is the SEC's unique filing ID (e.g., "0001193125-25-000001").
-        report_date is ISO format (e.g., "2024-12-31").
-
-    Raises
-    ------
-    RuntimeError
-        If no 10-Q filings are found in the submissions list.
+    Raises RuntimeError if the company has none.
     """
     sub = get_json(f"https://data.sec.gov/submissions/CIK{cik10}.json")
     recent = sub.get("filings", {}).get("recent", {})
@@ -324,77 +221,25 @@ def get_last_10q_accessions(cik10: str, n: int) -> List[Tuple[str, str]]:
     return out
 
 
-# ---------------------------------------------------------------------------
-# SEC EDGAR Archive Helpers: File Listing & Locating
-# ---------------------------------------------------------------------------
-
-
 def accession_base(cik10: str, accn: str) -> str:
-    """Construct the base URL for an EDGAR accession.
-
-    Args
-    ----
-    cik10 : str
-        10-digit CIK.
-    accn : str
-        Accession number (e.g., "0001193125-25-000001").
-
-    Returns
-    -------
-    str
-        EDGAR archive base URL (without trailing slash).
-
-    Example::
-
-        accession_base("0001783879", "0001193125-25-000001")
-        # → 'https://www.sec.gov/Archives/edgar/data/1783879/000119312525000001'
-    """
+    """Folder URL of one filing in the EDGAR archive, without a trailing slash."""
     cik_int = str(int(cik10))
     accn_nodash = accn.replace("-", "")
     return f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{accn_nodash}"
 
 
 def list_accession_files(cik10: str, accn: str) -> List[str]:
-    """List all file names in an EDGAR accession directory.
-
-    Uses the EDGAR index.json file to retrieve the directory listing.
-
-    Args
-    ----
-    cik10 : str
-        10-digit CIK.
-    accn : str
-        Accession number.
-
-    Returns
-    -------
-    List[str]
-        List of file names (without directory path).
-    """
+    """Names of the files in a filing's folder."""
     idx = get_json(f"{accession_base(cik10, accn)}/index.json")
     items = idx.get("directory", {}).get("item", [])
     return [it.get("name", "") for it in items if it.get("name")]
 
 
 def find_best_xlsx(cik10: str, accn: str) -> Optional[str]:
-    """Locate the Financial_Report.xlsx (or best XLSX substitute) in an accession.
+    """URL of a filing's Financial_Report.xlsx, or the closest thing to it.
 
-    Heuristic ranking:
-      1. financial_report.xlsx (exact match, case-insensitive)
-      2. Any .xlsx file with "financial" or "report" in name
-      3. Any other .xlsx file (fallback)
-
-    Args
-    ----
-    cik10 : str
-        10-digit CIK.
-    accn : str
-        Accession number.
-
-    Returns
-    -------
-    Optional[str]
-        Full EDGAR URL to the XLSX file, or None if not found.
+    Without one, takes the .xlsx with "financial" or "report" in its name, then the
+    shortest name. Returns None if the filing has no .xlsx.
     """
     base = accession_base(cik10, accn)
     files = list_accession_files(cik10, accn)
@@ -404,7 +249,6 @@ def find_best_xlsx(cik10: str, accn: str) -> Optional[str]:
     if "financial_report.xlsx" in lower:
         return f"{base}/{lower['financial_report.xlsx']}"
 
-    # Fallback: any XLSX with "financial" or "report" in name, ranked by length (shorter = more focused)
     candidates = [f for f in files if f.lower().endswith(".xlsx")]
     if candidates:
         ranked = sorted(
@@ -418,398 +262,13 @@ def find_best_xlsx(cik10: str, accn: str) -> Optional[str]:
     return None
 
 
-def find_filing_summary_url(cik10: str, accn: str) -> Optional[str]:
-    """Locate FilingSummary.xml in an accession.
-
-    FilingSummary.xml is the SEC's standard XBRL index file. It contains
-    metadata and URLs for HTML statement pages embedded in the XBRL filing.
-
-    Args
-    ----
-    cik10 : str
-        10-digit CIK.
-    accn : str
-        Accession number.
-
-    Returns
-    -------
-    Optional[str]
-        Full EDGAR URL to FilingSummary.xml, or None if not found.
-    """
-    base = accession_base(cik10, accn)
-    files = list_accession_files(cik10, accn)
-    for f in files:
-        if f.lower() == "filingsummary.xml":
-            return f"{base}/{f}"
-    return None
-
-
 # ---------------------------------------------------------------------------
-# Statement Parsing: XLSX and HTML Extraction
-# ---------------------------------------------------------------------------
-
-
-def normalize(s: str) -> str:
-    """Lowercase s, collapse runs of whitespace to a single space, and strip.
-
-    Used for case-insensitive line-item matching across different filing formats.
-
-    Examples::
-
-        normalize("  Net    Income  ")    # → 'net income'
-        normalize("CASH & CASH EQUIVALENTS")  # → 'cash & cash equivalents'
-    """
-    return re.sub(r"\s+", " ", str(s)).strip().lower()
-
-
-def best_sheet_name(sheet_names: List[str], kind: str) -> Optional[str]:
-    """Select the most likely sheet name for a statement type from an Excel workbook.
-
-    Scoring heuristic ranks sheet names by relevance to statement type (IS/BS/CF),
-    with penalties for notes, schedules, and other non-statement content.
-
-    Args
-    ----
-    sheet_names : List[str]
-        All sheet names in the workbook.
-    kind : str
-        Statement type: "is" (income statement), "bs" (balance sheet), "cf" (cash flow).
-
-    Returns
-    -------
-    Optional[str]
-        Best matching sheet name, or None if no sheet scores > 0.
-
-    Example::
-
-        sheets = ["Consolidated Statements of Operations", "Notes to Financials", "Data"]
-        best_sheet_name(sheets, "is")
-        # → 'Consolidated Statements of Operations'
-    """
-    sn = [(sh, normalize(sh)) for sh in sheet_names]
-    negatives = {"is": ["income taxes"], "bs": [], "cf": []}
-
-    if kind == "is":
-        strong = [
-            "statements of operations",
-            "statement of operations",
-            "consolidated statements of operations",
-        ]
-        medium = ["operations", "income statement", "statements of income"]
-        weak = ["income"]
-    elif kind == "bs":
-        strong = ["balance sheets", "balance sheet", "consolidated balance sheets"]
-        medium = ["financial position"]
-        weak = ["balance"]
-    else:
-        strong = [
-            "statements of cash flows",
-            "statement of cash flows",
-            "consolidated statements of cash flows",
-        ]
-        medium = ["cash flows", "cash flow"]
-        weak = ["cash"]
-
-    def score(name_n: str) -> int:
-        """Score a normalized sheet name; higher is better."""
-        for neg in negatives.get(kind, []):
-            if neg in name_n:
-                return -10_000
-        s = 0
-        if any(k in name_n for k in strong):
-            s += 100
-        if any(k in name_n for k in medium):
-            s += 30
-        if any(k in name_n for k in weak):
-            s += 5
-        if "statement" in name_n or "statements" in name_n:
-            s += 20
-        if "consolidated" in name_n:
-            s += 5
-        if "note" in name_n or "notes" in name_n or "schedule" in name_n:
-            s -= 20
-        return s
-
-    ranked = sorted(sn, key=lambda x: score(x[1]), reverse=True)
-    best = ranked[0][0] if ranked and score(ranked[0][1]) > 0 else None
-    return best
-
-
-def extract_statement_from_xlsx(xlsx_path: str, kind: str) -> pd.DataFrame:
-    """Extract a financial statement (IS/BS/CF) from an Excel workbook.
-
-    Strategy: Identify the best sheet by name heuristic, then search for
-    label (column 0) and numeric value (first column with 5+ values) columns.
-    Normalizes line items for cross-filing consistency.
-
-    Args
-    ----
-    xlsx_path : str
-        Path to Financial_Report.xlsx.
-    kind : str
-        Statement type: "is", "bs", or "cf".
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: line_item (raw), line_item_n (normalized), value (float).
-
-    Raises
-    ------
-    RuntimeError
-        If no usable sheet or numeric column is found.
-
-    Notes
-    -----
-    Many 10-Q XLSXs have inconsistent formatting. This function is resilient
-    to missing headers and floating-point noise (parse errors → NaN).
-    """
-    last_err: Optional[Exception] = None
-    with pd.ExcelFile(xlsx_path) as xl:
-        candidates: List[str] = []
-        best = best_sheet_name(xl.sheet_names, kind)
-        if best:
-            candidates.append(best)
-        for sh in xl.sheet_names:
-            if sh not in candidates:
-                candidates.append(sh)
-
-        for sh in candidates:
-            try:
-                # Use xl.parse() to avoid re-opening the file for each sheet
-                df = xl.parse(sh, header=None)
-                df = df.dropna(how="all").reset_index(drop=True)
-
-                label_col = 0
-                value_col = None
-                # Search columns 1–9 for the first with 5+ numeric values
-                for c in range(1, min(10, df.shape[1])):
-                    col = pd.to_numeric(df.iloc[:, c], errors="coerce")
-                    if col.notna().sum() >= 5:
-                        value_col = c
-                        break
-                if value_col is None:
-                    raise RuntimeError(f"No numeric value column in sheet={sh}")
-
-                out = pd.DataFrame(
-                    {
-                        "line_item": df.iloc[:, label_col].astype(str),
-                        "value": pd.to_numeric(df.iloc[:, value_col], errors="coerce"),
-                    }
-                )
-                out["line_item_n"] = out["line_item"].map(normalize)
-                out = out[out["line_item_n"].ne("")].copy()
-
-                if out["value"].notna().sum() < 5:
-                    raise RuntimeError(f"Too few numeric values in sheet={sh}")
-
-                return out
-            except (KeyError, IndexError, RuntimeError) as e:
-                last_err = e
-                continue
-
-    raise RuntimeError(
-        f"Failed to parse usable statement from {xlsx_path} kind={kind}. Last error: {last_err}"
-    )
-
-
-def parse_statement_html(url: str) -> pd.DataFrame:
-    """Parse an HTML financial statement page and return a normalized (line_item, value) frame.
-
-    Used as fallback when XLSX is unavailable. Pandas pd.read_html() extracts tables,
-    then we identify label (column 0) and value (best numeric) columns.
-
-    Args
-    ----
-    url : str
-        Full EDGAR URL to an R*.htm statement page.
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: line_item (raw), line_item_n (normalized), value (float).
-
-    Raises
-    ------
-    RuntimeError
-        If no usable table or numeric data is found — callers should
-        not silently swallow this; a missing statement is a data-quality issue.
-    """
-    html_bytes = get_bytes(url)
-    tables = pd.read_html(html_bytes)
-    if not tables:
-        raise RuntimeError(f"No HTML tables found at {url}")
-
-    # Pick the largest table by cell count
-    t = max(tables, key=lambda x: x.shape[0] * x.shape[1])
-    t = t.dropna(how="all").reset_index(drop=True)
-
-    label_col = 0
-    best_val_col = None
-    best_count = -1
-    # Search columns 1+ for the one with most numeric values
-    for c in range(1, t.shape[1]):
-        cnt = pd.to_numeric(t.iloc[:, c], errors="coerce").notna().sum()
-        if cnt > best_count:
-            best_count = cnt
-            best_val_col = c
-
-    if best_val_col is None or best_count < 3:
-        raise RuntimeError(
-            f"No usable numeric column found in HTML statement at {url} "
-            f"(best numeric count={best_count}). The page may have changed structure."
-        )
-
-    out = pd.DataFrame(
-        {
-            "line_item": t.iloc[:, label_col].astype(str),
-            "value": pd.to_numeric(t.iloc[:, best_val_col], errors="coerce"),
-        }
-    )
-    out["line_item_n"] = out["line_item"].map(normalize)
-    out = out[out["line_item_n"].ne("")].copy()
-
-    if len(out) < 3:
-        raise RuntimeError(
-            f"Parsed only {len(out)} rows from HTML statement at {url}. "
-            "Extraction likely failed — check if the HTML structure has changed."
-        )
-    return out
-
-
-def filing_summary_statement_urls(cik10: str, accn: str) -> Dict[str, str]:
-    """Extract statement page URLs from FilingSummary.xml.
-
-    Parses the XBRL metadata to locate Income Statement, Balance Sheet, and
-    Cash Flow Statement HTML pages. Returns a dict keyed by statement kind.
-
-    Args
-    ----
-    cik10 : str
-        10-digit CIK.
-    accn : str
-        Accession number.
-
-    Returns
-    -------
-    Dict[str, str]
-        {"is": url, "bs": url, "cf": url} with statement URLs.
-        Missing keys are omitted.
-    """
-    fs_url = find_filing_summary_url(cik10, accn)
-    if not fs_url:
-        return {}
-
-    xml_txt = get_text(fs_url)
-    root = etree.fromstring(xml_txt.encode("utf-8", errors="ignore"))
-    base = accession_base(cik10, accn)
-
-    reports = root.xpath(".//Report")
-    found: Dict[str, str] = {}
-
-    def score(kind: str, name: str) -> bool:
-        """Check if a report name matches the statement kind."""
-        n = normalize(name)
-        if kind == "is":
-            return ("operations" in n) or ("income" in n)
-        if kind == "bs":
-            return ("balance sheet" in n) or ("financial position" in n)
-        if kind == "cf":
-            return ("cash flows" in n) or ("cash flow" in n)
-        return False
-
-    for rep in reports:
-        short = rep.findtext("ShortName") or ""
-        longn = rep.findtext("LongName") or ""
-        html = rep.findtext("HtmlFileName") or ""
-        if not html:
-            continue
-
-        name = f"{short} {longn}"
-        if "is" not in found and score("is", name):
-            found["is"] = f"{base}/{html}"
-        if "bs" not in found and score("bs", name):
-            found["bs"] = f"{base}/{html}"
-        if "cf" not in found and score("cf", name):
-            found["cf"] = f"{base}/{html}"
-
-        if len(found) == 3:
-            break
-
-    return found
-
-
-# ---------------------------------------------------------------------------
-# Line Item Matching from Parsed Statements
-# ---------------------------------------------------------------------------
-
-
-def pick_lines(stmt: pd.DataFrame, wanted: Dict[str, List[str]]) -> Dict[str, Optional[float]]:
-    """Extract specific line items from a statement using regex patterns.
-
-    Searches the statement for line items matching each regex pattern in `wanted`,
-    and returns the first matching numeric value for each output line.
-
-    Args
-    ----
-    stmt : pd.DataFrame
-        Parsed statement with columns: line_item, line_item_n, value.
-    wanted : Dict[str, List[str]]
-        {"Output Line Name": [r"regex1", r"regex2", ...], ...}
-        Patterns are matched against the raw line_item column.
-
-    Returns
-    -------
-    Dict[str, Optional[float]]
-        {"Output Line Name": value_or_None, ...}
-
-    Example::
-
-        wanted = {"Revenue": [r"\\btotal\\b.*\\brevenue", r"\\bsales\\b"]}
-        pick_lines(stmt, wanted)
-        # → {"Revenue": 1234567.89}
-    """
-    res: Dict[str, Optional[float]] = {}
-    for out_line, pats in wanted.items():
-        found_val = None
-        for pat in pats:
-            rx = re.compile(pat, re.IGNORECASE)
-            hits = stmt[stmt["line_item"].str.contains(rx, na=False)]
-            if not hits.empty:
-                v = hits["value"].dropna()
-                if not v.empty:
-                    found_val = float(v.iloc[0])
-                    break
-        res[out_line] = found_val
-    return res
-
-
-# ---------------------------------------------------------------------------
-# CompanyFacts (XBRL Concepts) Extraction Helpers
+# CompanyFacts and revenue segments
 # ---------------------------------------------------------------------------
 
 
 def get_companyfacts(cik10: str) -> dict:
-    """Fetch the full CompanyFacts JSON from the SEC XBRL API.
-
-    CompanyFacts contains all XBRL facts (accounting concepts) filed by a company
-    across all periods and forms. Each fact has multiple observations (one per
-    filing period, possibly with different units and form types).
-
-    Args
-    ----
-    cik10 : str
-        10-digit CIK.
-
-    Returns
-    -------
-    dict
-        Full CompanyFacts JSON structure.
-
-    Notes
-    -----
-    The API response is typically 5–50 MB and can take several seconds to download.
-    """
+    """Every XBRL fact the company has filed, as one JSON document."""
     return get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json")
 
 
@@ -821,34 +280,17 @@ def extract_fact_all(
     forms: Optional[List[str]] = None,
     ytd_only: bool = False,
 ) -> pd.DataFrame:
-    """Extract one value per period end for a tag, from both 10-Q and 10-K filings.
+    """One value per period end for a tag, from 10-Q and 10-K filings.
 
-    The fp field is not used as a filter: it describes the filing, not the fact.
-    A December balance sheet only appears in a 10-K (fp=FY) until the next 10-Q
-    repeats it as a comparative, so filtering on fp=Q* drops the latest year end.
+    The fp field is not used as a filter: it describes the filing, not the fact. A
+    December balance sheet only appears in a 10-K (fp=FY) until the next 10-Q repeats
+    it as a comparative, so filtering on fp=Q* drops the latest year end.
 
-    Args
-    ----
-    companyfacts : dict
-        Full CompanyFacts JSON.
-    tag : str
-        XBRL concept name.
-    taxonomy : str
-        Fact namespace ("us-gaap").
-    unit : str
-        Unit key ("USD").
-    forms : Optional[List[str]]
-        Filing types (defaults to ["10-Q", "10-K"]).
-    ytd_only : bool
-        For duration facts: keep only facts that start on January 1 of the year
-        they end in. Use this before ytd_to_quarterly, so that a 3-month fact
-        sharing an end date with the year-to-date fact cannot replace it.
+    ytd_only keeps only facts that start on January 1 of the year they end in. Use it
+    before ytd_to_quarterly, so that a 3-month fact sharing an end date with the
+    year-to-date fact cannot replace it.
 
-    Returns
-    -------
-    pd.DataFrame
-        Columns: [end, tag] sorted by end date ascending.
-        One row per period end date (de-duplicated, keeping latest filed).
+    Returns columns [end, tag], oldest first. The latest filing wins for each date.
     """
     if forms is None:
         forms = ["10-Q", "10-K"]
@@ -887,36 +329,9 @@ def coalesce_tags_by_end(
     unit: str = "USD",
     ytd_only: bool = False,
 ) -> pd.DataFrame:
-    """Build a series by end date where value = first non-null across candidate tags.
+    """One series from several candidate tags: the first tag with a value wins at each date.
 
-    Merges multiple candidate tags (e.g., alternate names for the same concept)
-    and returns the first non-null value at each end date. Used for concepts
-    with multiple possible XBRL representations.
-
-    Args
-    ----
-    companyfacts : dict
-        CompanyFacts JSON.
-    tags : List[str]
-        Candidate tag names to try (in priority order).
-    taxonomy : str
-        Fact namespace.
-    unit : str
-        Unit key.
-    ytd_only : bool
-        Passed through to extract_fact_all.
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: [end, value] where value is first non-null across tags.
-
-    Example::
-
-        capex_series = coalesce_tags_by_end(facts, [
-            "PaymentsToAcquireProductiveAssets",
-            "PaymentsToAcquirePropertyPlantAndEquipment",
-        ])
+    Returns columns [end, value].
     """
     merged = None
     for tag in tags:
@@ -935,27 +350,14 @@ def coalesce_tags_by_end(
 
 
 def ytd_to_quarterly(df: pd.DataFrame, col: str) -> pd.DataFrame:
-    """Convert a year-to-date series to quarterly increments by differencing.
+    """Turn a year-to-date series into quarters by differencing.
 
-    HOOD reports cash flow items year to date: the Q2 filing holds 6 months, Q3
-    holds 9 and the 10-K holds 12. Each quarter is this YTD value less the YTD
-    value three months earlier. Q1 is taken as is.
+    Cash flow items are reported year to date: the Q2 filing holds 6 months, Q3 holds 9
+    and the 10-K holds 12. Each quarter is this value less the one three months earlier.
+    Q1 is taken as is. Assumes a calendar fiscal year.
 
-    If the prior quarter is missing the result is left blank. Differencing across
-    a gap would put two or three quarters of cash flow into one.
-
-    Args
-    ----
-    df : pd.DataFrame
-        Must contain an ``end`` column (period end date) and ``col`` (YTD value),
-        one row per period end. Calendar fiscal year (Dec 31) is assumed.
-    col : str
-        Column name of the YTD series to convert.
-
-    Returns
-    -------
-    pd.DataFrame
-        Copy of input df, sorted by end, with ``col`` as quarterly increments.
+    If the prior quarter is missing the result is blank. Differencing across a gap would
+    put two or three quarters of cash flow into one.
     """
     out = df.copy()
     out["end"] = pd.to_datetime(out["end"], errors="coerce")
@@ -976,26 +378,10 @@ def ytd_to_quarterly(df: pd.DataFrame, col: str) -> pd.DataFrame:
 
 
 def _find_revenue_disagg_sheet(xl) -> Optional[str]:
-    """Locate the revenue-disaggregation detail sheet inside a HOOD 10-Q XLSX.
+    """Name of the revenue note's detail sheet in a 10-Q workbook, or None.
 
-    HOOD breaks out three revenue segments in a note schedule:
-      - Transaction-based revenues
-      - Net interest revenues
-      - Other revenues
-
-    Sheet naming changed across filings:
-      2022–2023: "REVENUES - REVENUE DISAGGREGATE" or "REVENUES - Revenue Disaggregate"
-      2024+:     "REVENUES - Schedule of Revenue"
-
-    Args
-    ----
-    xl : pd.ExcelFile
-        Opened Excel workbook object.
-
-    Returns
-    -------
-    Optional[str]
-        Sheet name if found, else None.
+    The name has changed: "REVENUES - Revenue Disaggregate" in 2022 and 2023,
+    "REVENUES - Schedule of Revenue" from 2024.
     """
     for name in xl.sheet_names:
         n = name.upper()
@@ -1005,30 +391,12 @@ def _find_revenue_disagg_sheet(xl) -> Optional[str]:
 
 
 def parse_revenue_disagg_sheet(df: pd.DataFrame) -> dict:
-    """Extract the three top-level revenue segments from a parsed XLSX sheet.
+    """Read the three revenue segments, in dollars, from the revenue note's sheet.
 
-    The HOOD revenue note always has these section headers:
-      - "Total net interest revenues"   → Net Interest Revenue total
-      - "Transaction-based revenues"    → section header for transaction segment
-      - "Other revenues"                → section header for other revenue segment
-
-    The header/total ordering differs by year:
-      2024+: header → total immediately after (within 3 rows)
-      2023 : sub-items → header → total (same proximity rule applies)
-
-    The current-period 3-month value is always column index 1.
-
-    Args
-    ----
-    df : pd.DataFrame
-        Parsed XLSX sheet (header=None, so column 0 = labels, column 1+ = periods).
-
-    Returns
-    -------
-    dict
-        {"Transaction-based Revenue": val, "Net Interest Revenue": val,
-         "Other Revenue": val} in raw dollars (× 1,000,000 from millions).
-        Missing values are omitted from the dict.
+    Column 1 is the current 3-month period. Net interest has its own named total. The
+    other two totals are only trusted within 3 rows of their section header, because
+    sub-items carry similar labels. If other revenue is not found it is total revenue
+    less the other two. Segments that are not found are left out.
     """
     COL = 1  # current-period 3-month column (0-indexed; column 1 = 2nd column)
 
@@ -1105,23 +473,7 @@ def parse_revenue_disagg_sheet(df: pd.DataFrame) -> dict:
 
 
 def _find_revenue_disagg_htm_url(cik10: str, accn: str) -> Optional[str]:
-    """Parse FilingSummary.xml to find the revenue-disaggregation R*.htm page.
-
-    For filings that ship only HTML (no XLSX), fetches FilingSummary.xml and
-    searches for a report with "revenue" and "disaggregat" in the name.
-
-    Args
-    ----
-    cik10 : str
-        10-digit CIK.
-    accn : str
-        Accession number.
-
-    Returns
-    -------
-    Optional[str]
-        Full EDGAR URL to the R*.htm file, or None if not found or on error.
-    """
+    """URL of the revenue note's R*.htm page, for filings without a workbook, or None."""
     try:
         import xml.etree.ElementTree as ET
 
@@ -1150,36 +502,15 @@ def _find_revenue_disagg_htm_url(cik10: str, accn: str) -> Optional[str]:
 
 
 def _parse_revenue_disagg_htm(html: str) -> dict:
-    """Parse a REVENUES disaggregation R*.htm XBRL viewer page (HTML-only filings).
+    """Read the three revenue segments, in dollars, from an R*.htm page.
 
-    Strategy: strip all HTML tags to plain text, then use regex to extract the
-    first numeric column (3-month quarter) for three totals:
-      • "Total net interest revenues"                                  → NI
-      • "Total transaction-based revenues" (with/without "and other") → Txn
-      • Other = Total net revenues − NI − Txn
-
-    Args
-    ----
-    html : str
-        Raw HTML from the R*.htm XBRL page.
-
-    Returns
-    -------
-    dict
-        Partial dict with keys from {"Net Interest Revenue", "Transaction-based Revenue",
-        "Other Revenue"}. Missing values are omitted.
-
-    Notes
-    -----
-    SEC XBRL HTML pages use a fixed layout; this regex approach is brittle and
-    may break if SEC redesigns the viewer. The XLSX fallback (parse_revenue_disagg_sheet)
-    is preferred.
+    Strips the tags and takes the first number after each total's label. Other revenue
+    is total revenue less the other two. This depends on the SEC's page layout, so the
+    workbook is tried first.
     """
-    import re as _re
-
-    text = _re.sub(r"<[^>]+>", " ", html)
-    text = _re.sub(r"&#160;", " ", text)
-    text = _re.sub(r"\s+", " ", text)
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"&#160;", " ", text)
+    text = re.sub(r"\s+", " ", text)
 
     results: dict = {}
 
@@ -1188,7 +519,7 @@ def _parse_revenue_disagg_htm(html: str) -> dict:
 
         Handles parenthesis-notation negatives: e.g. $(123) → -123_000_000.
         """
-        m = _re.search(pattern + r"\s*\$?\s*(\()?([\d,]+)\)?", text, _re.IGNORECASE)
+        m = re.search(pattern + r"\s*\$?\s*(\()?([\d,]+)\)?", text, re.IGNORECASE)
         if not m:
             return None
         raw = m.group(2).replace(",", "")
@@ -1222,28 +553,10 @@ def extract_revenue_segments(
     out_dir: str = "sec_downloads",
     cik10: Optional[str] = None,
 ) -> dict:
-    """Extract the three revenue segments for a filing accession.
+    """The three revenue segments of one 10-Q, in dollars. None where not found.
 
-    Primary path: parse the pre-downloaded XLSX (sec_downloads/<accn>.xlsx).
-    Fallback path: for HTML-only filings (no XLSX), fetch the revenue
-    disaggregation R*.htm page from SEC EDGAR and parse it.
-
-    Args
-    ----
-    accn : str
-        Accession number (e.g., "0001193125-25-000001").
-    out_dir : str
-        Directory where XLSX is cached (default "sec_downloads").
-    cik10 : Optional[str]
-        10-digit CIK (required for HTML fallback; can be None to skip fallback).
-
-    Returns
-    -------
-    dict
-        {"Transaction-based Revenue": float|None,
-         "Net Interest Revenue":      float|None,
-         "Other Revenue":             float|None}
-        Keys with None values are omitted for brevity.
+    Reads the filing's workbook, which is downloaded into out_dir the first time. Falls
+    back to the R*.htm page when there is no workbook or it has no revenue sheet.
     """
     empty = {
         "Transaction-based Revenue": None,
@@ -1251,78 +564,36 @@ def extract_revenue_segments(
         "Other Revenue": None,
     }
 
-    # --- Primary: XLSX path ---
     xlsx_path = os.path.join(out_dir, f"{accn}.xlsx")
-    if os.path.exists(xlsx_path):
-        try:
-            import openpyxl as _openpyxl  # noqa: F401 (ensure it's available)
-
+    try:
+        if cik10 and not os.path.exists(xlsx_path):
+            url = find_best_xlsx(cik10, accn)
+            if url:
+                download_file(url, xlsx_path)
+        if os.path.exists(xlsx_path):
             with pd.ExcelFile(xlsx_path, engine="openpyxl") as xl:
                 sheet_name = _find_revenue_disagg_sheet(xl)
                 if sheet_name:
-                    df = xl.parse(sheet_name, header=None)
-                    segs = parse_revenue_disagg_sheet(df)
+                    segs = parse_revenue_disagg_sheet(xl.parse(sheet_name, header=None))
                     return {k: segs.get(k) for k in empty}
-        except (OSError, ValueError, KeyError) as e:
-            logger.warning(
-                "  [REV SEGMENTS] Could not parse %s: %s: %s — falling back to HTML",
-                xlsx_path,
-                type(e).__name__,
-                e,
-            )
+    except FETCH_ERRORS as e:
+        logger.warning("  [REV SEGMENTS] No usable workbook for %s (%s). Trying HTML.", accn, e)
 
-    # --- Fallback: R*.htm page from FilingSummary.xml ---
     if cik10 is None:
         return empty
     try:
         htm_url = _find_revenue_disagg_htm_url(cik10, accn)
-        if not htm_url:
-            return empty
-        html = get_text(htm_url)
-        segs = _parse_revenue_disagg_htm(html)
-        result = {k: segs.get(k) for k in empty}
-        if any(v is not None for v in result.values()):
-            logger.debug("  [REV SEGMENTS] Parsed from HTML R*.htm fallback (%s)", accn)
-        return result
-    except requests.exceptions.RequestException as e:
-        logger.debug(
-            "  [REV SEGMENTS] HTML fallback failed for %s: %s: %s", accn, type(e).__name__, e
-        )
-        return empty
+        segs = _parse_revenue_disagg_htm(get_text(htm_url)) if htm_url else {}
+    except FETCH_ERRORS as e:
+        logger.warning("  [REV SEGMENTS] No revenue page for %s (%s).", accn, e)
+        segs = {}
+    return {k: segs.get(k) for k in empty}
 
 
 def wide_from_series(
     df: pd.DataFrame, line_item: str, date_col: str, value_col: str, quarters: int
 ) -> pd.DataFrame:
-    """Convert a long (date, value) series to the wide row format used by this script.
-
-    Args
-    ----
-    df : pd.DataFrame
-        Long-format DataFrame with columns including date_col and value_col.
-    line_item : str
-        Name to put in the "Line Item" column of the output.
-    date_col : str
-        Column name with period end dates.
-    value_col : str
-        Column name with numeric values.
-    quarters : int
-        Maximum number of quarters to include (most recent first).
-
-    Returns
-    -------
-    pd.DataFrame
-        Wide-format DataFrame with one row (the line item), columns = ISO date strings.
-
-    Example::
-
-        df_long = pd.DataFrame({
-            "end": ["2024-12-31", "2024-09-30"],
-            "Revenue": [1000, 800]
-        })
-        wide_from_series(df_long, "Revenue", "end", "Revenue", 2)
-        # → 1 row, columns = ["Line Item", "2024-12-31", "2024-09-30"]
-    """
+    """One-row table in the raw CSV layout: Line Item, then one column per date, newest first."""
     s = df[[date_col, value_col]].dropna(subset=[date_col]).copy()
     s[date_col] = pd.to_datetime(s[date_col], errors="coerce")
     s = s.dropna(subset=[date_col]).sort_values(date_col, ascending=False).head(quarters)
@@ -1338,30 +609,14 @@ def derive_q4_from_annual(
     taxonomy: str = "us-gaap",
     unit: str = "USD",
 ) -> pd.DataFrame:
-    """Quarterly income-statement series, with Q4 = full year less Q1 + Q2 + Q3.
+    """Quarterly income statement series, with Q4 = full year less Q1 + Q2 + Q3.
 
-    Periods are classified by their length, not by the fp label. A Q3 10-Q holds
-    both the 3-month and the 9-month figure, with the same end date and the same
-    fp=Q3, so fp cannot tell them apart.
+    Periods are classified by their length, not by the fp label. A Q3 10-Q holds both
+    the 3-month and the 9-month figure, with the same end date and the same fp=Q3, so fp
+    cannot tell them apart.
 
-    Q4 is derived only when the March, June and September quarters of that year
-    are all present. Otherwise it is left out.
-
-    Args
-    ----
-    companyfacts : dict
-        CompanyFacts JSON.
-    tag : str
-        XBRL concept name (e.g., "Revenues", "NetIncomeLoss").
-    taxonomy : str
-        Fact namespace ("us-gaap").
-    unit : str
-        Unit key ("USD").
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: [end, tag], one row per quarter, sorted by end date.
+    Q4 is derived only when the March, June and September quarters of that year are all
+    present. Otherwise it is left out.
     """
     empty = pd.DataFrame({"end": pd.to_datetime([]), tag: []})
     records = (
@@ -1401,21 +656,7 @@ def derive_q4_from_annual(
 
 @dataclass
 class LineSpec:
-    """Specification for extracting a single line item from CompanyFacts.
-
-    Attributes
-    ----------
-    line_name : str
-        Output line name (e.g., "Total Revenue").
-    preferred_tags : List[str]
-        Candidate XBRL tag names, in priority order.
-    regex_fallback : Optional[str]
-        Regex pattern to match tags if none of the preferred tags exist.
-    taxonomy : str
-        XBRL namespace ("us-gaap" or "ifrs-full").
-    unit : str
-        XBRL unit ("USD", "EUR", etc.).
-    """
+    """A balance sheet line and the XBRL tags it can come from, in priority order."""
 
     line_name: str
     preferred_tags: List[str]
@@ -1430,7 +671,7 @@ def _tag_exists(companyfacts: dict, tag: str, taxonomy: str) -> bool:
 
 
 def _regex_find_tag(companyfacts: dict, pattern: str, taxonomy: str) -> Optional[str]:
-    """Find the first tag matching a regex pattern (case-insensitive)."""
+    """First tag, alphabetically, that matches a pattern."""
     rx = re.compile(pattern, re.IGNORECASE)
     facts = companyfacts.get("facts", {}).get(taxonomy, {})
     for t in sorted(facts.keys()):
@@ -1440,18 +681,7 @@ def _regex_find_tag(companyfacts: dict, pattern: str, taxonomy: str) -> Optional
 
 
 def resolve_tag(companyfacts: dict, spec: LineSpec) -> Tuple[Optional[str], str]:
-    """Resolve a LineSpec to an actual XBRL tag, or None if not found.
-
-    Tries preferred_tags first, then falls back to regex_fallback.
-
-    Returns
-    -------
-    Tuple[Optional[str], str]
-        (resolved_tag_name, reason_string) where reason is one of:
-        - "preferred" (found in preferred_tags)
-        - "regex:pattern" (found via regex_fallback)
-        - "missing" (not found)
-    """
+    """Find the tag for a LineSpec. Returns (tag or None, how it was found)."""
     for t in spec.preferred_tags:
         if _tag_exists(companyfacts, t, spec.taxonomy):
             return t, "preferred"
@@ -1467,28 +697,9 @@ def build_companyfacts_statement(
     specs: List[LineSpec],
     quarters: int = 10,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Build a wide-format balance sheet from CompanyFacts using a LineSpec list.
+    """Build the balance sheet in the raw CSV layout, and a report of the tags used.
 
-    For each LineSpec, resolves the XBRL tag and takes the balance at each period
-    end from 10-Q and 10-K filings alike, so year-end balances are included.
-    Returns both the wide-format statement (one row per line item) and an audit
-    report showing which tags were resolved and any extraction errors.
-
-    Args
-    ----
-    companyfacts : dict
-        CompanyFacts JSON.
-    specs : List[LineSpec]
-        List of line item specifications.
-    quarters : int
-        Number of quarters to include (most recent first).
-
-    Returns
-    -------
-    Tuple[pd.DataFrame, pd.DataFrame]
-        (wide_statement, tag_report) where:
-        - wide_statement: columns [Line Item, date1, date2, ...] (ISO format)
-        - tag_report: audit trail with columns [Statement Line, Resolved Tag, Reason, ...]
+    Takes balances from 10-Q and 10-K filings alike, so year ends are included.
     """
     report_rows = []
     merged = None
@@ -1526,231 +737,28 @@ def build_companyfacts_statement(
     return wide, pd.DataFrame(report_rows)
 
 
-def add_fcf_row(cf_tbl: pd.DataFrame, cfo_line: str, capex_line: str) -> pd.DataFrame:
-    """Add a Free Cash Flow row to a wide-format cash flow statement.
-
-    Computes FCF = CFO − Capex and appends as a new row.
-
-    Args
-    ----
-    cf_tbl : pd.DataFrame
-        Wide-format cash flow statement.
-    cfo_line : str
-        Line Item name for CFO (e.g., "Cash From Operations (CFO)").
-    capex_line : str
-        Line Item name for Capex (e.g., "Capex (Productive Assets)").
-
-    Returns
-    -------
-    pd.DataFrame
-        Copy of cf_tbl with FCF row appended (or original if missing required rows).
-    """
-    if cf_tbl.empty:
-        return cf_tbl
-    cf = cf_tbl.set_index("Line Item")
-    cols = list(cf.columns)
-    if cfo_line not in cf.index or capex_line not in cf.index:
-        return cf_tbl
-    cfo = pd.to_numeric(cf.loc[cfo_line], errors="coerce")
-    capex = pd.to_numeric(cf.loc[capex_line], errors="coerce")
-    fcf = cfo - capex
-    row = pd.DataFrame(
-        [["Free Cash Flow"] + [fcf.get(c, None) for c in cols]], columns=["Line Item"] + cols
-    )
-    return pd.concat([cf_tbl, row], ignore_index=True)
-
-
 # ---------------------------------------------------------------------------
-# Main Extraction Pipelines
+# The three statements
 # ---------------------------------------------------------------------------
-
-
-def run_statement_pipeline(
-    ticker: str, cik10: str, quarters: int
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Extract financial statements from 10-Q XLSX and FilingSummary HTML.
-
-    This pipeline is statement-focused: it parses the actual 10-Q statements
-    line-by-line, extracting user-specified line items via regex matching.
-    Output is one row per accession (filing), not one row per line item.
-
-    Args
-    ----
-    ticker : str
-        Stock ticker (used only for logging).
-    cik10 : str
-        10-digit CIK.
-    quarters : int
-        Number of recent 10-Q filings to process.
-
-    Returns
-    -------
-    Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]
-        (df_is, df_bs, df_cf) where each has columns:
-        [report_date, accession, line_item1, line_item2, ...]
-    """
-    filings = get_last_10q_accessions(cik10, quarters)
-
-    out_dir = str(REPO_ROOT / "sec_downloads")
-    os.makedirs(out_dir, exist_ok=True)
-
-    # Line item extraction patterns. Regex patterns are matched against raw statement
-    # line items (case-insensitive). The first pattern to match provides the value.
-    wanted_is = {
-        # HOOD uses labels like "Transaction-based revenues" and "Net interest revenues"
-        # Keep these patterns literal to avoid false matches.
-        "Transaction-based revenue": [r"\btransaction[- ]based revenues?\b"],
-        "Net interest revenue": [r"\bnet interest revenues?\b"],
-        # Never match generic "other" (it will pull other income/expense, OCI, etc.)
-        "Other revenue": [r"\bother revenues?\b"],
-        "Total revenue": [
-            r"\btotal (?:net )?revenues?\b",
-            r"\btotal net revenues?\b",
-            r"\btotal revenues?\b",
-        ],
-        "Operating expenses": [r"\btotal operating expenses\b", r"\boperating expenses\b"],
-        # Often not a standalone statement line; may remain blank (that is OK).
-        "Stock-based compensation": [
-            r"\bstock[- ]based compensation\b",
-            r"\bshare[- ]based compensation\b",
-        ],
-        "Net income": [r"\bnet income\b", r"\bnet loss\b"],
-    }
-
-    wanted_bs = {
-        "Cash & equivalents": [r"cash and cash equivalents"],
-        "Restricted cash": [r"restricted cash"],
-        "Assets under custody": [r"assets under custody", r"\bauc\b", r"custody"],
-        "Receivables": [r"receivables", r"receivable"],
-        "Debt": [
-            r"long[- ]term debt",
-            r"total debt",
-            r"borrowings",
-            r"notes payable",
-            r"convertible",
-        ],
-        "Payables": [r"accounts payable", r"payables", r"accrued"],
-        "Equity": [r"total.*equity", r"stockholders.? equity", r"shareholders.? equity"],
-    }
-
-    wanted_cf = {
-        "Net income": [r"net income", r"net loss"],
-        "Stock-based compensation": [
-            r"stock[- ]based compensation",
-            r"share[- ]based compensation",
-        ],
-        "Change in working capital": [
-            r"changes? in operating assets and liabilities",
-            r"change in working capital",
-        ],
-        "Capex": [
-            r"purchase of property",
-            r"payments to acquire property",
-            r"capital expenditures",
-        ],
-        "CFO": [r"net cash.*operating activities"],
-    }
-
-    rows_is, rows_bs, rows_cf = [], [], []
-
-    for accn, report_date in filings:
-        logger.info("\n[STATEMENTS] Processing %s (%s)", accn, report_date)
-
-        xlsx_url = find_best_xlsx(cik10, accn)
-        xlsx_path = None
-
-        if xlsx_url:
-            xlsx_path = os.path.join(out_dir, f"{accn}.xlsx")
-            if not os.path.exists(xlsx_path):
-                try:
-                    download_file(xlsx_url, xlsx_path)
-                    logger.debug("[STATEMENTS] Downloaded XLSX")
-                except (requests.exceptions.RequestException, OSError) as e:
-                    logger.warning("[STATEMENTS] XLSX download failed: %s: %s", type(e).__name__, e)
-                    xlsx_path = None
-
-        stmt_is = stmt_bs = stmt_cf = None
-
-        if xlsx_path and os.path.exists(xlsx_path):
-            try:
-                stmt_is = extract_statement_from_xlsx(xlsx_path, "is")
-                stmt_bs = extract_statement_from_xlsx(xlsx_path, "bs")
-                stmt_cf = extract_statement_from_xlsx(xlsx_path, "cf")
-                logger.debug("[STATEMENTS] Parsed from XLSX")
-            except (OSError, KeyError, IndexError, RuntimeError) as e:
-                logger.warning("[STATEMENTS] XLSX parse failed: %s: %s", type(e).__name__, e)
-                stmt_is = stmt_bs = stmt_cf = None
-
-        # Fallback to FilingSummary.xml HTML statement pages
-        if stmt_is is None or stmt_bs is None or stmt_cf is None:
-            urls = filing_summary_statement_urls(cik10, accn)
-            if len(urls) == 3:
-                try:
-                    stmt_is = parse_statement_html(urls["is"])
-                    stmt_bs = parse_statement_html(urls["bs"])
-                    stmt_cf = parse_statement_html(urls["cf"])
-                    logger.debug("[STATEMENTS] Parsed from FilingSummary HTML")
-                except (AttributeError, ValueError) as e:
-                    logger.warning("[STATEMENTS] HTML parse failed: %s: %s", type(e).__name__, e)
-            else:
-                logger.warning("[STATEMENTS] FilingSummary statement URLs not found")
-
-        if stmt_is is None or stmt_bs is None or stmt_cf is None:
-            logger.warning("[STATEMENTS] Skipping accession: no parsable statements")
-            continue
-
-        is_vals = pick_lines(stmt_is, wanted_is)
-        bs_vals = pick_lines(stmt_bs, wanted_bs)
-        cf_vals = pick_lines(stmt_cf, wanted_cf)
-
-        cfo = cf_vals.get("CFO")
-        capex = cf_vals.get("Capex")
-        fcf = (cfo - capex) if (cfo is not None and capex is not None) else None
-
-        rows_is.append({"report_date": report_date, "accession": accn, **is_vals})
-        rows_bs.append({"report_date": report_date, "accession": accn, **bs_vals})
-        rows_cf.append(
-            {"report_date": report_date, "accession": accn, **cf_vals, "Free cash flow": fcf}
-        )
-
-    df_is = pd.DataFrame(rows_is).sort_values("report_date", ascending=False)
-    df_bs = pd.DataFrame(rows_bs).sort_values("report_date", ascending=False)
-    df_cf = pd.DataFrame(rows_cf).sort_values("report_date", ascending=False)
-    return df_is, df_bs, df_cf
 
 
 def run_companyfacts_pipeline(
     ticker: str, cik10: str, quarters: int
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Extract financial statements from SEC CompanyFacts (XBRL).
+    """Build the three raw statements and the tag report from the SEC's XBRL data.
 
-    This pipeline is GAAP-focused: it extracts XBRL concepts (accounting facts)
-    and produces wide-format statements (one row per line item, columns per quarter).
-    It handles YTD→quarterly conversion, derives Q4 from annual, and pulls revenue
-    segments from the 10-Q XLSX note schedules.
+    Cash flow items are year to date in the filings and are differenced into quarters.
+    Q4 flows are the 10-K full year less Q1 to Q3. Revenue segments are not tagged
+    separately, so they come from the revenue note of each 10-Q.
 
-    Args
-    ----
-    ticker : str
-        Stock ticker (used for logging and output naming).
-    cik10 : str
-        10-digit CIK.
-    quarters : int
-        Number of quarters to include in output.
-
-    Returns
-    -------
-    Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]
-        (is_tbl, bs_tbl, cf_tbl, tag_report) where:
-        - is_tbl, bs_tbl, cf_tbl: wide-format statements (one row per line item)
-        - tag_report: audit trail showing XBRL tag resolution for each line item
+    Returns (income statement, balance sheet, cash flow, tag report).
     """
     logger.info("\n[COMPANYFACTS] Downloading companyfacts")
     facts = get_companyfacts(cik10)
 
     out_dir = str(REPO_ROOT / "sec_downloads")
 
-    # Use the same 10-Q report dates as the statement pipeline to avoid mixing in 10-K year-end points.
+    # Only these quarter ends, and the Decembers between them, are kept below.
     filings_10q = get_last_10q_accessions(cik10, quarters)
     report_dates_10q = {rdate for _, rdate in filings_10q if rdate}
 
@@ -1885,7 +893,7 @@ def run_companyfacts_pipeline(
     # --------------- Revenue Segments from XLSX Note ---------------
     # XBRL rolls all revenue into a single Revenues tag; the segment breakdown
     # (Transaction-based, Net Interest, Other) only exists in the note schedule.
-    # We parse the pre-downloaded 10-Q XLSXs and stitch the values into is_tbl.
+    # Read it from each 10-Q workbook and add the rows to is_tbl.
     logger.info("[COMPANYFACTS] Extracting revenue segments from XLSX note schedules…")
     seg_by_date: dict[str, dict] = {}  # "2025-03-31" → {seg: raw_dollar_value}
     for accn, report_date in filings_10q:
@@ -2128,12 +1136,12 @@ def run_companyfacts_pipeline(
 
 
 # ---------------------------------------------------------------------------
-# CLI and Main Entry Point
+# Command line
 # ---------------------------------------------------------------------------
 
 
 def main(argv: Optional[List[str]] = None) -> None:
-    """Main entry point: parse arguments and run both extraction pipelines."""
+    """Pull the filings and write the raw CSVs to data/."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--ticker", type=str, default=TICKER)
     parser.add_argument("--quarters", type=int, default=10)
@@ -2145,56 +1153,20 @@ def main(argv: Optional[List[str]] = None) -> None:
     cik10 = get_cik_from_ticker(ticker)
     logger.info("Ticker=%s CIK=%s Quarters=%s", ticker, cik10, quarters)
 
-    # Statement-based segmented extraction (one row per accession)
-    stmt_is, stmt_bs, stmt_cf = run_statement_pipeline(ticker, cik10, quarters)
-
-    # CompanyFacts GAAP extraction + proxies (one row per line item, columns per quarter)
-    cf_is, cf_bs, cf_cf, cf_rep = run_companyfacts_pipeline(ticker, cik10, quarters)
-
-    # Save outputs
-    stmt_is_path = DATA_DIR / f"{ticker}_stmt_IS_{quarters}Q.csv"
-    stmt_bs_path = DATA_DIR / f"{ticker}_stmt_BS_{quarters}Q.csv"
-    stmt_cf_path = DATA_DIR / f"{ticker}_stmt_CF_{quarters}Q.csv"
-
-    cf_is_path = DATA_DIR / f"{ticker}_companyfacts_IS_{quarters}Q.csv"
-    cf_bs_path = DATA_DIR / f"{ticker}_companyfacts_BS_{quarters}Q.csv"
-    cf_cf_path = DATA_DIR / f"{ticker}_companyfacts_CF_{quarters}Q.csv"
-    cf_rep_path = DATA_DIR / f"{ticker}_companyfacts_tag_report.csv"
-
-    stmt_is.to_csv(stmt_is_path, index=False)
-    stmt_bs.to_csv(stmt_bs_path, index=False)
-    stmt_cf.to_csv(stmt_cf_path, index=False)
-
-    cf_is.to_csv(cf_is_path, index=False)
-    cf_bs.to_csv(cf_bs_path, index=False)
-    cf_cf.to_csv(cf_cf_path, index=False)
-    cf_rep.to_csv(cf_rep_path, index=False)
-
-    logger.info("\nSaved statement-parsed CSVs:")
-    logger.info("%s", stmt_is_path)
-    logger.info("%s", stmt_bs_path)
-    logger.info("%s", stmt_cf_path)
-
-    logger.info("\nSaved companyfacts CSVs:")
-    logger.info("%s", cf_is_path)
-    logger.info("%s", cf_bs_path)
-    logger.info("%s", cf_cf_path)
-    logger.info("%s", cf_rep_path)
-
-    logger.info("\nNotes:")
-    logger.info(
-        "1) Assets under custody may be blank. If it is not in statements, it is a KPI in MD&A, not GAAP."
-    )
-    logger.info(
-        "2) If 'Other revenue' is noisy, tighten its regex from '\\bother\\b' to the exact label from the statement."
-    )
-    logger.info("3) Securities Loaned is customer collateral. Corporate Debt is a separate row.")
+    inc, bal, cash, tags = run_companyfacts_pipeline(ticker, cik10, quarters)
+    for table, name in (
+        (inc, f"IS_{quarters}Q"),
+        (bal, f"BS_{quarters}Q"),
+        (cash, f"CF_{quarters}Q"),
+        (tags, "tag_report"),
+    ):
+        path = DATA_DIR / f"{ticker}_companyfacts_{name}.csv"
+        table.to_csv(path, index=False)
+        logger.info("Saved %s", path)
 
 
 if __name__ == "__main__":
-    import logging as _logging
-
-    _logging.basicConfig(
+    logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(message)s",
     )
