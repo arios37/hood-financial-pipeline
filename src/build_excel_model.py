@@ -1,112 +1,54 @@
 """
-HOOD Excel Model Builder - Generate 7-Sheet Financial Model Workbook
-======================================================================
+Reads the model CSVs written by hood_data_transform.py and writes
+HOOD_Financial_Model.xlsx with seven sheets. Every forecast cell is an Excel formula
+that leads back to the Assumptions sheet, so you can change an input and watch it flow.
 
-WHAT THIS MODULE DOES:
-  Reads model data CSVs (income statement, balance sheet, cash flow) produced by
-  hood_data_transform.py and generates HOOD_Financial_Model.xlsx with seven sheets.
-  All forecast cells use Excel formulas that reference the Assumptions sheet,
-  enabling scenario analysis via formula updates without manual recalculation.
+INPUTS (DATA_DIR)
+  model_income_statement.csv, model_balance_sheet.csv, model_cash_flow.csv
+  manifest.json              which cells are estimates or carried-forward balances
+  config/scenarios.yaml      bull and bear overrides
 
-WHY IT EXISTS:
-  Financial models built in Excel require complex integrations across multiple
-  statements (IS -> BS -> CF). This module automates:
-    * Consistent formatting and styling across all sheets
-    * Formula-driven forecast consistency (one input source of truth)
-    * Cross-sheet references that maintain balance-sheet equality and cash flow logic
-    * Scenario analysis via YAML configuration (bull/base/bear assumptions)
+OUTPUT (OUTPUT_DIR)
+  HOOD_Financial_Model.xlsx, or HOOD_Financial_Model_<scenario>.xlsx
+  If LibreOffice is installed the file is saved with calculated values.
 
-INPUTS:
-  * model_income_statement.csv   - quarterly historical and formula structure
-  * model_balance_sheet.csv      - quarterly historical balance sheet items
-  * model_cash_flow.csv          - quarterly historical cash flow items
-  * config.yaml, scenarios.yaml  - assumption defaults and scenario overrides
-  All CSVs are produced by hood_data_transform.py in the DATA_DIR folder.
+SHEETS
+  1. Assumptions           inputs, the FY2025 actual beside each, integrity checks
+  2. Income Statement      quarterly actuals + 4-year forecast
+  3. Balance Sheet         actuals + forecast, with a real balance check
+  4. Cash Flow             actuals + forecast, cash roll-forward
+  5. Valuation             DCF two ways, exit multiples, market price, WACC x growth grid
+  6. Sensitivity Analysis  FCF, net income and revenue tables for year 1
+  7. Model Guide           headline results, navigation, limitations
 
-OUTPUTS:
-  * HOOD_Financial_Model.xlsx (or HOOD_Financial_Model_<scenario>.xlsx)
-    Location: OUTPUT_DIR (defined in config module)
+ACCOUNTING NOTES
+  Costs. HOOD's OperatingExpenses tag is the total of all operating costs. It already
+    holds brokerage and transaction costs and SBC. The model splits it into "ex. SBC"
+    and SBC, and adds nothing else.
+  Tax. Charged on pre-tax income (operating income + other income). Expense is
+    positive in actuals and in the forecast.
+  Balance sheet. Everything the model does not forecast (user receivables, segregated
+    cash, securities borrowed, user payables and so on) sits in Net Other Assets. That
+    line is a residual at the opening date. After that it only moves with capex less
+    D&A, so the forecast balance check is a real test and not a plug.
+  Periods. Every cross-sheet link is made by period label, never by column position.
 
-SHEETS (in order):
-  1. Assumptions       - All driver inputs (BLUE text, YELLOW fill); checks appended
-  2. Income Statement  - Historical + 4-year forecast (all formulas reference Assumptions)
-  3. Balance Sheet     - Historical + 4-year forecast (Cash from FCF; Debt = revolver)
-  4. Cash Flow         - Historical + 4-year forecast (CFO = NI+SBC-ΔAR+ΔAP; FCF = CFO-Capex)
-  5. Valuation         - DCF, exit multiples, WACC x TGR sensitivity
-  6. Sensitivity       - OpEx % x Revenue Growth and NI% x Volume tables
-  7. Model Guide       - Navigation, key assumptions, audit trail
-
-FORMATTING STANDARDS:
-  Colors:
-    * Blue (#0000FF)       - input assumption cells (user-editable)
-    * Black (#000000)      - formula/computed cells (read-only)
-    * Yellow (#FFFF00)     - background fill for input cells
-    * Navy (#1F2D3D)       - section/sheet headers
-    * Light Blue (#EFF6FF) - forecast column background
-
-  Number Formats:
-    * Currency:  $#,##0;($#,##0);"-"
-    * Percent:   0.0%
-    * Multiples: 0.0"x"  (e.g. 3.2x)
-    * EPS:       "$"0.00  (e.g. $3.45)
-
-  Column Widths:
-    * Line-item column (A):  30 characters
-    * Data columns (B+):     15 characters
-
-HOW TO RUN:
+USAGE
   python -m src.build_excel_model [--scenario bull|base|bear]
-
-  Examples:
-    python -m src.build_excel_model              # base case
-    python -m src.build_excel_model --scenario bull   # bull scenario
-    python -m src.build_excel_model --scenario bear   # bear scenario
-
-SCENARIO MANAGEMENT:
-  * Base case: Default assumptions from ASSUMPTIONS_SPEC
-  * Bull/Bear: Override specific assumptions via scenarios.yaml
-  * Validation: All scenario overrides validated against assumption bounds
-  * Bounds (enforced at build-time):
-    - Growth rates:     -50% to +200%
-    - Tax rates:        0% to 50%
-    - WACC:            5% to 30%
-    - Terminal Growth:  0% to 10%
-
-KEY ACCOUNTING NOTES:
-  OpEx vs SBC Split:
-    HOOD's XBRL 'OperatingExpenses' includes Stock-Based Compensation.
-    This model SPLITS them for visibility:
-      * "Op. Exp. (ex. SBC)" = reported OpEx - SBC  (historically derived)
-      * "Stock-Based Comp."  = SBC (directly from XBRL)
-      * Total = sum (no double-counting)
-    Forecast: opex_pct is calibrated ex-SBC (~42% of revenue).
-
-  Three-Statement Integration (no circularity):
-    * Income Statement: Independent revenue growth (Txn, NI, Other segments)
-    * Balance Sheet: Cash rolls from CF FCF; Debt = draw-only revolver
-    * Cash Flow: Sources derived from IS and BS cross-references
-    * Circular Guard: Interest is flat (not debt-dependent), avoiding loops
-
-DEPENDENCIES:
-  * openpyxl - Excel workbook creation and styling
-  * pandas - CSV reading and data manipulation
-  * PyYAML - Scenario configuration parsing
-  * config module - Shared layout constants (row/column indices, paths)
-
-MODULE STRUCTURE:
-  * Constants (lines 50-120): Color codes, fonts, borders, number formats
-  * Helper functions (lines 120-480): Cell styling, title/header application
-  * Sheet builders (lines 500-2400): Detailed logic for each of 7 sheets
-  * Validators (lines 2200-2330): CSV integrity and scenario bounds checking
-  * main() (lines 2487-2729): Entry point; orchestrates CSV loading and sheet generation
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
+import math
 import os
 import sys
-from typing import Optional
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +57,15 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+import pandas as pd
+import yaml
+from openpyxl import Workbook
+from openpyxl.comments import Comment
+from openpyxl.formatting.rule import ColorScaleRule, FormulaRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
+
 from config import (
     BS_ROW,
     CF_ROW,
@@ -123,70 +74,72 @@ from config import (
     HIST_COL_START,
     IS_ROW,
     LABEL_COL,
+    LAST_ACTUAL_YEAR,
     NUM_FCST_COLS,
     OUTPUT_DIR,
     REPO_ROOT,
+    SENS_ROW,
     TICKER,
+    VAL_ROW,
 )
+from src.recalc import RecalcError, recalculate
 
-OUTPUT_DIR.mkdir(exist_ok=True)
-
-import pandas as pd
-from openpyxl import Workbook
-from openpyxl.formatting.rule import CellIsRule, ColorScaleRule, FormulaRule
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # Color & style constants
 # ---------------------------------------------------------------------------
 
 # Hex colours (no leading #)
-C_BLUE   = "0000FF"
-C_BLACK  = "000000"
+C_BLUE = "0000FF"
+C_BLACK = "000000"
 C_YELLOW = "FFFF00"
-C_WHITE  = "FFFFFF"
-C_HEADER = "1F2D3D"   # dark navy for section headers
-C_FCST   = "EFF6FF"   # light blue tint for forecast columns
-C_FCST_H = "1A56DB"   # forecast column header text
-C_GREY   = "F2F2F2"   # alternating row fill
-C_SUBHDR = "D9D9D9"   # section sub-header fill
+C_WHITE = "FFFFFF"
+C_HEADER = "1F2D3D"  # dark navy for section headers
+C_FCST = "EFF6FF"  # light blue tint for forecast columns
+C_FCST_H = "1A56DB"  # forecast column header text
+C_SUBHDR = "D9D9D9"  # section sub-header fill
 
 # Fonts
-FONT_INPUT  = Font(name="Calibri", size=10, color=C_BLUE,  bold=False)
-FONT_FORMULA= Font(name="Calibri", size=10, color=C_BLACK, bold=False)
-FONT_BOLD   = Font(name="Calibri", size=10, color=C_BLACK, bold=True)
-FONT_TITLE  = Font(name="Calibri", size=13, color=C_WHITE, bold=True)
-FONT_HDR    = Font(name="Calibri", size=10, color=C_WHITE, bold=True)
-FONT_NOTE   = Font(name="Calibri", size=9,  color="595959", italic=True)
+# Blue is a number typed in, black is a formula.
+FONT_INPUT = Font(name="Calibri", size=10, color=C_BLUE, bold=False)
+FONT_INPUT_BOLD = Font(name="Calibri", size=10, color=C_BLUE, bold=True)
+FONT_FORMULA = Font(name="Calibri", size=10, color=C_BLACK, bold=False)
+FONT_BOLD = Font(name="Calibri", size=10, color=C_BLACK, bold=True)
+FONT_TITLE = Font(name="Calibri", size=13, color=C_WHITE, bold=True)
+FONT_HDR = Font(name="Calibri", size=10, color=C_WHITE, bold=True)
+FONT_NOTE = Font(name="Calibri", size=9, color="595959", italic=True)
 
 # Fills
 FILL_YELLOW = PatternFill("solid", fgColor=C_YELLOW)
 FILL_HEADER = PatternFill("solid", fgColor=C_HEADER)
-FILL_FCST   = PatternFill("solid", fgColor=C_FCST)
-FILL_GREY   = PatternFill("solid", fgColor=C_GREY)
+FILL_FCST = PatternFill("solid", fgColor=C_FCST)
 FILL_SUBHDR = PatternFill("solid", fgColor=C_SUBHDR)
-FILL_NONE     = PatternFill()
-FILL_GREEN_CF = PatternFill("solid", fgColor="C6EFCE")   # conditional format: pass / zero
-FILL_RED_CF   = PatternFill("solid", fgColor="FFC7CE")   # conditional format: fail / non-zero
+FILL_GREEN_CF = PatternFill("solid", fgColor="C6EFCE")  # conditional format: pass / zero
+FILL_RED_CF = PatternFill("solid", fgColor="FFC7CE")  # conditional format: fail / non-zero
+FILL_FLAG = PatternFill("solid", fgColor="F8CBAD")  # estimate or carried-forward balance
 
 # Borders
-_THIN   = Side(style="thin",   color="BFBFBF")
+_THIN = Side(style="thin", color="BFBFBF")
 _MEDIUM = Side(style="medium", color="808080")
+_THICK = Side(style="thick", color=C_BLACK)
 _DOUBLE = Side(style="double", color=C_BLACK)
-BORDER_BOTTOM_MED    = Border(bottom=_MEDIUM)
-BORDER_BOTTOM_DOUBLE = Border(bottom=_DOUBLE)
-BORDER_TOP_THIN      = Border(top=_THIN)
+BORDER_TOTAL = Border(bottom=_MEDIUM)
+BORDER_GRAND_TOTAL = Border(bottom=_DOUBLE)
 
-# Number formats (per spec)
-NUM_CURRENCY = "$#,##0;($#,##0);\"-\""
-NUM_PCT      = "0.0%"
-NUM_MULT     = '0.0"x"'   # leverage multiples e.g. 3.2x
-NUM_EPS      = '"$"0.00'  # diluted EPS e.g. $3.45
+# Number formats
+NUM_CURRENCY = '$#,##0;($#,##0);"-"'
+NUM_PCT = "0.0%"
+NUM_PCT_SIGNED = "0.0%;(0.0%)"
+NUM_MULT = '0.0"x"'  # leverage multiples e.g. 3.2x
+NUM_EPS = "$#,##0.00;($#,##0.00)"  # per-share dollars
+NUM_SHARES = "#,##0.0"  # share counts, in millions
+NUM_CHECK = "0.00"  # check cells, so a pass reads 0.00 and not a dash
 
-# Column widths (per spec)
-COL_W_LABEL = 30
-COL_W_DATA  = 15
+COL_W_DATA = 11.5
+CHARS_PER_WIDTH = 1.45  # characters of 9pt note text per unit of column width
+NOTE_COLS = 9  # notes on the statement sheets span the label and eight quarters
+
 
 def cl(col_idx: int) -> str:
     """Return Excel column letter for a 1-based column index."""
@@ -197,6 +150,7 @@ def cl(col_idx: int) -> str:
 # Generic cell styler
 # ---------------------------------------------------------------------------
 
+
 def style_cell(
     cell,
     value=None,
@@ -206,24 +160,7 @@ def style_cell(
     alignment: Optional[Alignment] = None,
     border=None,
 ) -> None:
-    """Apply formatting to an openpyxl cell in-place (selective update).
-
-    Convenience wrapper that allows setting only specific cell attributes without
-    overwriting others. Any argument left as None is skipped, allowing fine-grained
-    control over cell styling without needing to preserve/restore existing attributes.
-
-    Args:
-        cell: openpyxl Cell object to format.
-        value: Cell value (any type); if None, cell value unchanged.
-        font (Font, optional): Font object; if provided, overwrites cell font.
-        fill (PatternFill, optional): Fill/background color object.
-        num_format (str, optional): Number format code (e.g., "$#,##0" for currency).
-        alignment (Alignment, optional): Alignment object (horizontal, vertical, indent).
-        border (Border, optional): Border object (top, bottom, left, right).
-
-    Returns:
-        None (modifies cell in-place).
-    """
+    """Set a cell's value and styles. Anything left as None is not touched."""
     if value is not None:
         cell.value = value
     if font:
@@ -239,2877 +176,1894 @@ def style_cell(
 
 
 # ---------------------------------------------------------------------------
-# Sheet 1 — Assumptions
+# Period layout: every cross-sheet reference goes through these maps
+# ---------------------------------------------------------------------------
+
+BASE_QUARTERS = [f"Q{q} {LAST_ACTUAL_YEAR}" for q in (1, 2, 3, 4)]
+PRIOR_QUARTERS = [f"Q{q} {LAST_ACTUAL_YEAR - 1}" for q in (1, 2, 3, 4)]
+OPENING = BASE_QUARTERS[-1]  # last actual balance sheet = opening balance sheet
+VALUATION_DATE = date(LAST_ACTUAL_YEAR, 12, 31)
+
+
+def prev_period(label: str) -> str:
+    """The period before a label: 'Q1 2025' -> 'Q4 2024', 'FY2026E' -> 'Q4 2025'."""
+    if label.startswith("FY"):
+        i = FCST_YEARS.index(label)
+        return FCST_YEARS[i - 1] if i else OPENING
+    quarter, year = int(label[1]), int(label[3:])
+    return f"Q{quarter - 1} {year}" if quarter > 1 else f"Q4 {year - 1}"
+
+
+def trailing_year(label: str) -> list[str]:
+    """The four quarters ending at a quarter label, oldest first."""
+    out = [label]
+    while len(out) < 4:
+        out.insert(0, prev_period(out[0]))
+    return out
+
+
+@dataclass
+class Layout:
+    """Period label -> column letter, for each statement sheet."""
+
+    inc: dict[str, str]
+    bal: dict[str, str]
+    cash: dict[str, str]
+
+    @classmethod
+    def from_frames(cls, df_is: pd.DataFrame, df_bs: pd.DataFrame, df_cf: pd.DataFrame) -> Layout:
+        def letters(df: pd.DataFrame) -> dict[str, str]:
+            return {p: cl(HIST_COL_START + i) for i, p in enumerate([*df.columns, *FCST_YEARS])}
+
+        return cls(letters(df_is), letters(df_bs), letters(df_cf))
+
+    def is_ref(self, period: str, row: str) -> str:
+        return f"'Income Statement'!{self.inc[period]}{IS_ROW[row]}"
+
+    def bs_ref(self, period: str, row: str) -> str:
+        return f"'Balance Sheet'!{self.bal[period]}{BS_ROW[row]}"
+
+    def cf_ref(self, period: str, row: str) -> str:
+        return f"'Cash Flow'!{self.cash[period]}{CF_ROW[row]}"
+
+    def is_sum(self, periods: list[str], row: str) -> str:
+        return "(" + "+".join(self.is_ref(p, row) for p in periods) + ")"
+
+    def cf_sum(self, periods: list[str], row: str) -> str:
+        return "(" + "+".join(self.cf_ref(p, row) for p in periods) + ")"
+
+
+# (line, period) -> "estimated" or "forward_filled", from the transform manifest
+Flags = dict[tuple[str, str], str]
+
+FLAG_TEXT = {
+    "estimated": "Estimate. Total revenue split by the Q1-Q3 segment mix of the same year.",
+    "forward_filled": "Carried forward from the prior quarter. Not reported in the source data.",
+}
+
+
+# ---------------------------------------------------------------------------
+# Shared sheet helpers
+# ---------------------------------------------------------------------------
+
+
+def _write_fcst_cell(
+    ws, ref: str, formula, bold: bool = False, num_format: str = NUM_CURRENCY
+) -> None:
+    """Write a forecast cell: light-blue fill, right aligned, currency unless told otherwise."""
+    style_cell(
+        ws[ref],
+        formula,
+        font=FONT_BOLD if bold else FONT_FORMULA,
+        fill=FILL_FCST,
+        num_format=num_format,
+        alignment=Alignment(horizontal="right"),
+    )
+
+
+def _write_hist_cell(
+    ws,
+    ref: str,
+    value,
+    bold: bool = False,
+    num_format: str = NUM_CURRENCY,
+    flag: Optional[str] = None,
+) -> None:
+    """Write an actual: blue if it is a number, black if it is a formula.
+
+    A flagged value gets an orange fill and a comment that says why.
+    """
+    if isinstance(value, str):
+        font = FONT_BOLD if bold else FONT_FORMULA
+    else:
+        font = FONT_INPUT_BOLD if bold else FONT_INPUT
+    style_cell(
+        ws[ref],
+        value,
+        font=font,
+        num_format=num_format,
+        alignment=Alignment(horizontal="right"),
+        fill=FILL_FLAG if flag else None,
+    )
+    if flag:
+        ws[ref].comment = Comment(FLAG_TEXT[flag], "model")
+
+
+def _writer(period: str) -> Callable[..., None]:
+    """The cell writer for a period: forecast style or actual style."""
+    return _write_fcst_cell if period in FCST_YEARS else _write_hist_cell
+
+
+def _row_label(ws, row: int, text: str, bold: bool = False) -> None:
+    """Write a row label in column A."""
+    style_cell(
+        ws.cell(row=row, column=LABEL_COL),
+        text,
+        font=FONT_BOLD if bold else FONT_FORMULA,
+        fill=FILL_SUBHDR if bold else None,
+        alignment=Alignment(horizontal="left", indent=1),
+    )
+
+
+def _section_header(ws, row: int, text: str, last_col: int) -> None:
+    """Grey section bar across the sheet."""
+    style_cell(ws.cell(row=row, column=1), text, font=FONT_BOLD, fill=FILL_SUBHDR)
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=last_col)
+
+
+def _separator(ws, row: int, last_col: int) -> None:
+    """Thin grey rule across the sheet."""
+    ws.row_dimensions[row].height = 6
+    for ci in range(1, last_col + 1):
+        ws.cell(row=row, column=ci).fill = FILL_SUBHDR
+
+
+def _total_lines(ws, rows: dict[int, Border], last_col: int) -> None:
+    """Rule under each total row, the same across actuals and forecast."""
+    for row, border in rows.items():
+        for ci in range(1, last_col + 1):
+            ws.cell(row=row, column=ci).border = border
+
+
+def _wrapped(ws, row: int, text: str, first_col: int = 1, last_col: int = 1) -> None:
+    """Write a wrapped note across some columns, and make the row tall enough to show it.
+
+    Excel does not fit row heights to merged cells, so the height is worked out here.
+    """
+    width = sum(ws.column_dimensions[cl(c)].width for c in range(first_col, last_col + 1))
+    style_cell(
+        ws.cell(row=row, column=first_col),
+        text,
+        font=FONT_NOTE,
+        alignment=Alignment(wrap_text=True, vertical="top"),
+    )
+    if last_col > first_col:
+        ws.merge_cells(start_row=row, start_column=first_col, end_row=row, end_column=last_col)
+    ws.row_dimensions[row].height = 12.5 * math.ceil(len(text) / (width * CHARS_PER_WIDTH)) + 1
+
+
+def _footnotes(ws, row: int, notes: list[str], last_col: int) -> None:
+    """Write italic notes, one row each."""
+    for i, text in enumerate(notes):
+        _wrapped(ws, row + i, text, last_col=last_col)
+
+
+def _flag_notes(flags: Flags, kind: str) -> list[str]:
+    """One footnote naming every flagged cell of a kind, or nothing."""
+    cells = ", ".join(f"{line} {period}" for (line, period), k in flags.items() if k == kind)
+    return [f"Orange cells: {FLAG_TEXT[kind]} ({cells})"] if cells else []
+
+
+def _pass_fail_format(ws, cells: str, first: str) -> None:
+    """Green when the value is zero to the cent, red otherwise."""
+    for rule, fill in ((f"ABS({first})<0.01", FILL_GREEN_CF), (f"ABS({first})>=0.01", FILL_RED_CF)):
+        ws.conditional_formatting.add(cells, FormulaRule(formula=[rule], fill=fill))
+
+
+def _apply_title_row(ws, title: str, last_col: int, row: int = 1) -> None:
+    """Dark title bar across the sheet."""
+    ws.row_dimensions[row].height = 22
+    style_cell(
+        ws.cell(row=row, column=1),
+        title,
+        font=FONT_TITLE,
+        fill=FILL_HEADER,
+        alignment=Alignment(horizontal="left", vertical="center", indent=1),
+    )
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=last_col)
+
+
+def _start_statement(ws, title: str, quarters: list[str], width: float) -> None:
+    """Title, unit note, period headers and column widths for a statement sheet.
+
+    Actuals have a dark header and forecast years a light-blue one.
+    """
+    last_col = LABEL_COL + len(quarters) + NUM_FCST_COLS
+    ws.column_dimensions[cl(LABEL_COL)].width = width
+    for ci in range(HIST_COL_START, last_col + 1):
+        ws.column_dimensions[cl(ci)].width = COL_W_DATA
+    _apply_title_row(ws, title, last_col)
+    style_cell(
+        ws.cell(row=2, column=1),
+        "$ in millions. Actuals by quarter, forecast by year. Blue is typed in, black is a formula.",
+        font=FONT_NOTE,
+    )
+    ws.cell(row=3, column=1).fill = FILL_HEADER
+    for ci, label in enumerate([*quarters, *FCST_YEARS], start=HIST_COL_START):
+        forecast = label in FCST_YEARS
+        style_cell(
+            ws.cell(row=3, column=ci),
+            label,
+            font=Font(name="Calibri", size=10, color=C_FCST_H, bold=True) if forecast else FONT_HDR,
+            fill=PatternFill("solid", fgColor="C7D8F8") if forecast else FILL_HEADER,
+            alignment=Alignment(horizontal="center"),
+        )
+    ws.freeze_panes = "B4"
+
+
+# ---------------------------------------------------------------------------
+# Sheet 1: Assumptions
 # ---------------------------------------------------------------------------
 
 # Each entry: label, value, is_pct, dict-key  (None = spacer row; value=None = section header)
 ASSUMPTIONS_SPEC = [
     # ---- Transaction Revenue ----
     ("Transaction Revenue Growth  (crypto / equities / options)", None, False, None),
-    ("  FY2026E Growth %",               0.30,  True,  "txn_growth_y1"),
-    ("  FY2027E Growth %",               0.25,  True,  "txn_growth_y2"),
-    ("  FY2028E Growth %",               0.20,  True,  "txn_growth_y3"),
-    ("  FY2029E Growth %",               0.18,  True,  "txn_growth_y4"),
+    ("  FY2026E Growth %", 0.30, True, "txn_growth_y1"),
+    ("  FY2027E Growth %", 0.25, True, "txn_growth_y2"),
+    ("  FY2028E Growth %", 0.20, True, "txn_growth_y3"),
+    ("  FY2029E Growth %", 0.18, True, "txn_growth_y4"),
     None,
     # ---- Net Interest Revenue ----
-    ("Net Interest Revenue Growth  (Fed-funds-rate sensitive)", None, False, None),
-    ("  FY2026E Growth %",               0.15,  True,  "ni_growth_y1"),
-    ("  FY2027E Growth %",               0.10,  True,  "ni_growth_y2"),
-    ("  FY2028E Growth %",               0.08,  True,  "ni_growth_y3"),
-    ("  FY2029E Growth %",               0.05,  True,  "ni_growth_y4"),
+    ("Net Interest Revenue Growth  (sensitive to the fed funds rate)", None, False, None),
+    ("  FY2026E Growth %", 0.15, True, "ni_growth_y1"),
+    ("  FY2027E Growth %", 0.10, True, "ni_growth_y2"),
+    ("  FY2028E Growth %", 0.08, True, "ni_growth_y3"),
+    ("  FY2029E Growth %", 0.05, True, "ni_growth_y4"),
     None,
     # ---- Other Revenue ----
-    ("Other Revenue Growth  (Gold subscriptions / other)",       None, False, None),
-    ("  FY2026E Growth %",               0.20,  True,  "other_growth_y1"),
-    ("  FY2027E Growth %",               0.15,  True,  "other_growth_y2"),
-    ("  FY2028E Growth %",               0.12,  True,  "other_growth_y3"),
-    ("  FY2029E Growth %",               0.10,  True,  "other_growth_y4"),
+    ("Other Revenue Growth  (Gold subscriptions / other)", None, False, None),
+    ("  FY2026E Growth %", 0.20, True, "other_growth_y1"),
+    ("  FY2027E Growth %", 0.15, True, "other_growth_y2"),
+    ("  FY2028E Growth %", 0.12, True, "other_growth_y3"),
+    ("  FY2029E Growth %", 0.10, True, "other_growth_y4"),
     None,
-    # ---- Cost of Revenue ----
-    ("Cost of Revenue  (txn rebates, clearing, execution costs)", None, False, None),
-    ("  Cost of Revenue % of Rev",       0.15,  True,  "cogs_pct"),
+    # ---- Operating Expenses (ex. SBC): declining with operating leverage ----
+    ("Operating Expenses % of Revenue  (all costs, ex. SBC)", None, False, None),
+    ("  FY2026E OpEx %", 0.42, True, "opex_pct_y1"),
+    ("  FY2027E OpEx %", 0.40, True, "opex_pct_y2"),
+    ("  FY2028E OpEx %", 0.38, True, "opex_pct_y3"),
+    ("  FY2029E OpEx %", 0.37, True, "opex_pct_y4"),
     None,
-    # ---- Operating Expenses (ex. SBC) — declining with operating leverage ----
-    ("Op. Expenses % of Rev (ex. SBC — declining with scale)", None, False, None),
-    ("  FY2026E OpEx %",                 0.42,  True,  "opex_pct_y1"),
-    ("  FY2027E OpEx %",                 0.40,  True,  "opex_pct_y2"),
-    ("  FY2028E OpEx %",                 0.38,  True,  "opex_pct_y3"),
-    ("  FY2029E OpEx %",                 0.37,  True,  "opex_pct_y4"),
+    # ---- Stock-Based Compensation: declining with scale ----
+    ("Stock-Based Compensation % of Revenue", None, False, None),
+    ("  FY2026E SBC %", 0.07, True, "sbc_pct_y1"),
+    ("  FY2027E SBC %", 0.065, True, "sbc_pct_y2"),
+    ("  FY2028E SBC %", 0.06, True, "sbc_pct_y3"),
+    ("  FY2029E SBC %", 0.06, True, "sbc_pct_y4"),
     None,
-    # ---- Stock-Based Compensation — declining with scale ----
-    ("Stock-Based Compensation % of Rev (declining with scale)", None, False, None),
-    ("  FY2026E SBC %",                  0.07,  True,  "sbc_pct_y1"),
-    ("  FY2027E SBC %",                  0.065, True,  "sbc_pct_y2"),
-    ("  FY2028E SBC %",                  0.06,  True,  "sbc_pct_y3"),
-    ("  FY2029E SBC %",                  0.06,  True,  "sbc_pct_y4"),
+    # ---- Tax and other income ----
+    ("Tax and Other Income", None, False, None),
+    ("  FY2026E Tax Rate", 0.21, True, "tax_rate_y1"),
+    ("  FY2027E Tax Rate", 0.21, True, "tax_rate_y2"),
+    ("  FY2028E Tax Rate", 0.21, True, "tax_rate_y3"),
+    ("  FY2029E Tax Rate", 0.21, True, "tax_rate_y4"),
+    ("  Other Income per Year ($M)", 14.0, False, "other_income"),
     None,
-    # ---- D&A ----
-    ("Depreciation & Amortization",      None,  False, None),
-    ("  D&A % of Rev",                   0.03,  True,  "da_pct"),
-    None,
-    # ---- Tax Schedule ----
-    ("Tax Schedule  (NOL-adjusted effective rates)", None, False, None),
-    ("  FY2026E Effective Tax Rate",     0.05,  True,  "tax_rate_y1"),
-    ("  FY2027E Effective Tax Rate",     0.10,  True,  "tax_rate_y2"),
-    ("  FY2028E Effective Tax Rate",     0.15,  True,  "tax_rate_y3"),
-    ("  FY2029E Effective Tax Rate",     0.21,  True,  "tax_rate_y4"),
-    None,    # <- NOL note written here (row 32)
-    # ---- NOL Tracking ----
-    ("NOL Tracking",                     None,  False, None),
-    ("  NOL Carryforward Balance ($M)", 2000.0, False, "nol_balance"),
-    ("  Statutory Tax Rate",             0.21,  True,  "statutory_rate"),
-    None,
-    # ---- Working Capital ----
-    ("Working Capital Drivers",          None,  False, None),
-    ("  Receivables & Settlement Assets % of Rev", 0.36, True, "recv_pct"),
-    ("  Payables % of Revenue",          0.34,  True,  "pay_pct"),
-    ("  Minimum Cash Balance ($M)",     500.0,  False, "min_cash"),
-    ("  Capital Expenditures % of Rev",  0.01,  True,  "capex_pct"),
-    None,
-    # ---- Other Income ----
-    ("Other Income  (corporate interest + non-operating)", None, False, None),
-    ("  FY2026E–FY2029E Annual Amount ($M)", 150.0, False, "other_income"),
-    None,
-    # ---- Per-Share ----
-    ("Per-Share Data",                   None,  False, None),
-    ("  Diluted Shares Outstanding ($M)", 1100.0, False, "shares_diluted"),
+    # ---- Balance sheet and cash flow drivers ----
+    ("Balance Sheet and Cash Flow Drivers", None, False, None),
+    ("  D&A % of Revenue", 0.019, True, "da_pct"),
+    ("  Capital Expenditures % of Revenue", 0.01, True, "capex_pct"),
+    ("  Broker Receivables % of Annual Revenue", 0.095, True, "recv_pct"),
+    ("  Accounts Payable % of Annual Revenue", 0.104, True, "pay_pct"),
+    ("  Minimum Cash Balance ($M)", 500.0, False, "min_cash"),
     None,
     # ---- Valuation ----
-    ("Valuation Inputs",                 None,  False, None),
-    ("  WACC",                           0.12,  True,  "wacc"),
-    ("  Terminal Growth Rate",           0.03,  True,  "terminal_growth"),
-    ("  Exit EV / EBITDA Multiple",      20.0,  False, "exit_ebitda_mult"),
-    ("  Exit EV / Revenue Multiple",      5.0,  False, "exit_rev_mult"),
-    ("  Mid-Year Convention (1=Yes, 0=No)", 1.0, False, "mid_year"),
-    None,
-    # ---- Debt Limits ----
-    # WARNING: removing or reordering these two rows will shift WACC/TGR row indices
-    # used by the assumption-bounds validator in validate_model.py.  Add new rows here,
-    # after the existing Valuation block.
-    ("Revolver Constraints  (simplified draw-only mechanic)",  None,  False, None),
-    ("  Minimum Debt Balance ($M)",       0.0,  False, "min_debt"),
-    ("  Maximum Debt Balance ($M)",    5000.0,  False, "max_debt"),
+    ("Valuation Inputs", None, False, None),
+    ("  Diluted Shares (millions)", 917.7, False, "shares_diluted"),
+    ("  WACC", 0.12, True, "wacc"),
+    ("  Terminal Growth Rate", 0.03, True, "terminal_growth"),
+    ("  Exit EV / EBITDA Multiple", 20.0, False, "exit_ebitda_mult"),
+    ("  Exit EV / Revenue Multiple", 5.0, False, "exit_rev_mult"),
+    ("  Mid-Year Convention (1=Yes, 0=No)", 1, False, "mid_year"),
+    (f"  Share Price on 12/31/{LAST_ACTUAL_YEAR} ($)", 113.10, False, "market_price"),
 ]
-# After loop: row = 59.  map_start = 61.  checks_start = 76.
+
+FIRST_ASSUMPTION_ROW = 4
+
+_GROWTH = (-0.50, 2.00)
+_PCT = (0.00, 1.00)
+_TAX = (0.00, 0.50)
+
+# Allowed range per key. The builder rejects a scenario outside it, and the
+# validator rejects a workbook outside it.
+ASSUMPTION_BOUNDS: dict[str, tuple[float, float]] = {
+    **{f"{seg}_growth_y{y}": _GROWTH for seg in ("txn", "ni", "other") for y in (1, 2, 3, 4)},
+    **{f"{cost}_pct_y{y}": _PCT for cost in ("opex", "sbc") for y in (1, 2, 3, 4)},
+    **{f"tax_rate_y{y}": _TAX for y in (1, 2, 3, 4)},
+    "da_pct": _PCT,
+    "capex_pct": _PCT,
+    "recv_pct": _PCT,
+    "pay_pct": _PCT,
+    "other_income": (-5_000.0, 5_000.0),
+    "min_cash": (0.0, 50_000.0),
+    "shares_diluted": (1.0, 50_000.0),
+    "wacc": (0.05, 0.30),
+    "terminal_growth": (0.00, 0.10),
+    "exit_ebitda_mult": (0.0, 100.0),
+    "exit_rev_mult": (0.0, 50.0),
+    "mid_year": (0, 1),
+    "market_price": (0.0, 10_000.0),
+}
+
+# Allowed range for the yellow axis steps on the Valuation and Sensitivity sheets.
+STEP_BOUNDS = (0.001, 0.50)
+
+_FORMATS = {
+    "shares_diluted": NUM_SHARES,
+    "exit_ebitda_mult": NUM_MULT,
+    "exit_rev_mult": NUM_MULT,
+    "mid_year": "0",
+    "market_price": NUM_EPS,
+}
 
 
-def build_assumptions(ws, is_fcst_col_start: int, hist_recv_pct=None, hist_pay_pct=None, spec=None) -> tuple[dict[str, str], int]:
-    """
-    Populate the Assumptions sheet.
-    Parameters:
-      is_fcst_col_start – first forecast column index on the Income Statement sheet
-                          (used to build NOL depletion memo cross-references)
-      hist_recv_pct     – optional historical receivables % for annotation
-      hist_pay_pct      – optional historical payables % for annotation
-      spec              – optional override of ASSUMPTIONS_SPEC; defaults to module-level list
-    Returns (cell_refs, checks_start):
-      cell_refs   – dict {key: absolute_cell_ref} for use in forecast formulas
-      checks_start – first row available for the integrity checks block
-    """
-    ws.column_dimensions["A"].width = 40
-    ws.column_dimensions["B"].width = 16
-    ws.column_dimensions["C"].width = 26.33
+def _assumption_notes(refs: dict[str, str], lay: Layout) -> dict[str, str]:
+    """Assumption key -> note beside it. Notes with results in them are formulas, so they
+    follow the inputs."""
+    R, grid = VAL_ROW, VAL_ROW["grid_hdr"]
 
-    # Row 1 – title bar
-    ws.row_dimensions[1].height = 24
-    style_cell(ws["A1"], f"{TICKER} Financial Model — Assumptions",
-               font=FONT_TITLE, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells("A1:B1")
+    def text(ref: str, fmt: str) -> str:
+        return f'"&TEXT({ref},"{fmt}")&"'
 
-    # Row 2 – note
-    style_cell(ws["A2"], "All blue cells are model inputs.  Values in $ millions.",
-               font=FONT_NOTE)
+    def grid_range(ends: tuple[str, str], prices: tuple[str, str]) -> str:
+        low, high = (text(f"Valuation!{x}", "0.0%") for x in ends)
+        first, last = (text(f"Valuation!{x}", "$0.00") for x in prices)
+        return f"{low} to {high} moves the headline DCF from {first} to {last} a share."
 
-    # Row 3 – column headers
-    for letter, label in [("A", "Driver"), ("B", "Value")]:
-        style_cell(ws[f"{letter}3"], label, font=FONT_HDR, fill=FILL_HEADER,
-                   alignment=Alignment(horizontal="center", vertical="center"))
-    ws.row_dimensions[3].height = 16
+    def multiple(col: str) -> str:
+        metric, factor = f"Valuation!{col}{R['Exit Metric']}", f"Valuation!{col}{R['Exit Factor']}"
+        each = text(f"{metric}*{factor}/{refs['shares_diluted']}", "$0.00")
+        growth = text(f"Valuation!{col}{R['Exit Growth']}", "0.0%")
+        return f"Each 1.0x is worth {each} a share. This one implies {growth} growth forever."
 
-    cell_refs: dict[str, str] = {}
-    row = 4
+    year1_costs = text(lay.is_ref(FCST_YEARS[0], "Total Costs"), "$#,##0")
+    return {
+        "txn_growth_y1": "Growth rates are my judgment, not guidance.",
+        "opex_pct_y1": "Total operating expenses less SBC. Brokerage and transaction costs are in it.",
+        "opex_pct_y2": "=\"Robinhood's 2026 guide (Feb 10, 2026) is $2.6B to $2.725B for Adjusted OpEx plus "
+        "SBC. That leaves out credit losses ($114M in FY2025), large legal costs and one-time items. "
+        f'FY2026E OpEx plus SBC here is {year1_costs}M with all of those in it."',
+        "sbc_pct_y1": "Share-based compensation from the cash flow statement.",
+        "tax_rate_y1": "Statutory 21%, no NOL credit: I found no sourced NOL balance.",
+        "other_income": "Held at the FY2025 reported amount.",
+        "da_pct": "FY2025 reported D&A was $86M.",
+        "capex_pct": "Property and equipment only. With $39M of capitalized software, FY2025 was 1.2%.",
+        "recv_pct": "Year-end receivables from brokers and dealers / full-year revenue.",
+        "pay_pct": "Year-end accounts payable and accrued expenses / full-year revenue.",
+        "min_cash": "Judgment. Below it the model draws corporate debt. No effect on value per share.",
+        "shares_diluted": "Q4 2025 diluted weighted average, 917,718,432, from the Feb 10, 2026 release.",
+        "wacc": '="Judgment, with no CAPM build in this model. '
+        + grid_range((f"A{grid + 1}", f"A{grid + 5}"), (f"D{grid + 1}", f"D{grid + 5}"))
+        + '"',
+        "terminal_growth": '="Judgment. '
+        + grid_range((f"B{grid}", f"F{grid}"), (f"B{grid + 3}", f"F{grid + 3}"))
+        + '"',
+        "exit_ebitda_mult": f'="Judgment, with no peer set in this model. {multiple("B")}"',
+        "exit_rev_mult": f'="Judgment, with no peer set in this model. {multiple("C")}"',
+        "mid_year": "1 discounts each year's cash from the middle of the year, 0 from the end.",
+        "market_price": "Closing price. Only used for the comparison on the Valuation sheet.",
+    }
 
-    for item in (spec or ASSUMPTIONS_SPEC):
-        # Blank spacer row
-        if item is None:
-            row += 1
-            continue
 
-        label, value, is_pct, key = item
-
-        # Section sub-header (value is None)
-        if value is None:
-            style_cell(ws[f"A{row}"], label,
-                       font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-                       fill=FILL_SUBHDR)
-            ws.merge_cells(f"A{row}:B{row}")
-            row += 1
-            continue
-
-        # Normal assumption row
-        style_cell(ws[f"A{row}"], label, font=FONT_FORMULA)
-
-        vc = ws[f"B{row}"]
-        vc.value        = value
-        vc.font         = FONT_INPUT
-        vc.fill         = FILL_YELLOW
-        vc.number_format = NUM_PCT if is_pct else NUM_CURRENCY
-        vc.alignment    = Alignment(horizontal="center")
-        vc.border       = Border(bottom=_THIN)
-
-        if key:
-            cell_refs[key] = f"Assumptions!$B${row}"
-
-        # Track NOL note position (spacer row after tax_rate_y4)
-        if key == "tax_rate_y4":
-            _nol_note_row = row + 1   # the None spacer immediately after
-
-        # Historical WC calibration notes (column C)
-        if key == "recv_pct" and hist_recv_pct is not None:
-            c = ws.cell(row=row, column=3)
-            c.value = f"(hist. avg: {hist_recv_pct:.0%} — incl. brokerage settlement recv)"
-            c.font = FONT_NOTE
-        if key == "pay_pct" and hist_pay_pct is not None:
-            c = ws.cell(row=row, column=3)
-            c.value = f"(hist. avg: {hist_pay_pct:.0%} — incl. brokerage settlement pay)"
-            c.font = FONT_NOTE
-
-        row += 1
-
-    # NOL context note on the spacer row after tax_rate_y4
-    nol_c = ws.cell(row=_nol_note_row, column=1)
-    nol_c.value = (
-        "HOOD reported ~$2B NOL carryforward. Effective tax rate ramps from ~5% (FY2026E) "
-        "to statutory 21% (FY2029E) as the NOL is consumed."
+def _limit_input(ws, ref: str, low: float, high: float, whole: bool = False) -> None:
+    """Make Excel reject a typed value outside the allowed range."""
+    rule = DataValidation(
+        type="whole" if whole else "decimal",
+        operator="between",
+        formula1=str(low),
+        formula2=str(high),
+        allow_blank=False,
+        showErrorMessage=True,
+        errorTitle="Out of range",
+        error=f"Enter a number from {low:g} to {high:g}"
+        + (f" ({low * 100:g}% to {high * 100:g}%)." if high <= 2 and not whole else "."),
     )
-    nol_c.font = FONT_NOTE
-    ws.merge_cells(f"A{_nol_note_row}:B{_nol_note_row}")
+    rule.add(ref)
+    ws.add_data_validation(rule)
 
-    # ---- NOL Depletion Schedule (memo, rows 54–59) ----
-    nol_memo_row = row   # row = 54 after loop
-    ws.row_dimensions[nol_memo_row].height = 16
-    c = ws.cell(row=nol_memo_row, column=1)
-    style_cell(c, "NOL Depletion Schedule (memo — informational)",
-               font=Font(name="Calibri", size=9, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(f"A{nol_memo_row}:F{nol_memo_row}")
 
-    # Column headers
-    hdr_r = nol_memo_row + 1
-    for ci, label in enumerate(["", "FY2026E", "FY2027E", "FY2028E", "FY2029E"], start=1):
-        c = ws.cell(row=hdr_r, column=ci)
-        style_cell(c, label, font=FONT_HDR, fill=FILL_HEADER,
-                   alignment=Alignment(horizontal="center"))
+def assumption_rows(spec: Optional[list] = None) -> dict[str, int]:
+    """Assumption key -> row on the Assumptions sheet. Shared with the validator."""
+    return {
+        item[3]: FIRST_ASSUMPTION_ROW + i
+        for i, item in enumerate(spec or ASSUMPTIONS_SPEC)
+        if item is not None and item[3] is not None
+    }
 
-    # Row labels and formulas
-    oi_r    = IS_ROW["Operating Income"]
-    nol_ref = cell_refs["nol_balance"]   # Assumptions!$B$34
 
-    memo_labels = ["  Taxable Income ($M)", "  NOL Used ($M)", "  NOL Remaining ($M)"]
-    for mi, lbl in enumerate(memo_labels):
-        r = hdr_r + 1 + mi
-        style_cell(ws.cell(row=r, column=1), lbl, font=FONT_NOTE)
+def _fy_actual_formulas(lay: Layout) -> dict[str, str]:
+    """Assumption key -> formula for the same ratio in the last actual year."""
+    fy, prior = BASE_QUARTERS, PRIOR_QUARTERS
+    rev = lay.is_sum(fy, "Total Revenue")
+    pretax = lay.is_sum(fy, "Pretax Income")
 
-    for fi in range(NUM_FCST_COLS):
-        col_idx = 2 + fi
-        is_let  = cl(is_fcst_col_start + fi)
-        ti_r  = hdr_r + 1   # taxable income row
-        nu_r  = hdr_r + 2   # NOL used row
-        nr_r  = hdr_r + 3   # NOL remaining row
-        ti_cell = ws.cell(row=ti_r, column=col_idx)
-        nu_cell = ws.cell(row=nu_r, column=col_idx)
-        nr_cell = ws.cell(row=nr_r, column=col_idx)
+    out = {
+        "opex_pct_y1": f"={lay.is_sum(fy, 'Operating Expenses')}/{rev}",
+        "sbc_pct_y1": f"={lay.is_sum(fy, 'SBC')}/{rev}",
+        "tax_rate_y1": f"={lay.is_sum(fy, 'Tax Provision')}/{pretax}",
+        "other_income": f"={lay.is_sum(fy, 'Other Income')}",
+        "da_pct": f"={lay.cf_sum(fy, 'DA')}/{rev}",
+        "capex_pct": f"={lay.cf_sum(fy, 'Capex')}/{rev}",
+        "recv_pct": f"={lay.bs_ref(OPENING, 'Receivables')}/{rev}",
+        "pay_pct": f"={lay.bs_ref(OPENING, 'Payables')}/{rev}",
+        "shares_diluted": f"={lay.is_ref(OPENING, 'Diluted Shares')}",
+    }
+    if all(p in lay.inc for p in prior):
+        for key, row in (("txn", "Txn Revenue"), ("ni", "NI Revenue"), ("other", "Other Revenue")):
+            out[f"{key}_growth_y1"] = f"={lay.is_sum(fy, row)}/{lay.is_sum(prior, row)}-1"
+    return out
 
-        ti_cell.value        = f"=MAX('Income Statement'!{is_let}{oi_r},0)"
-        ti_cell.number_format = NUM_CURRENCY
-        ti_cell.font         = FONT_FORMULA
-        ti_cell.fill         = FILL_FCST
-        ti_cell.alignment    = Alignment(horizontal="right")
 
-        if fi == 0:
-            nol_open = nol_ref   # absolute ref to assumption cell
-        else:
-            prev_nr_let = cl(2 + fi - 1)
-            nol_open = f"{prev_nr_let}{nr_r}"
+def build_assumptions(ws, lay: Layout, spec: list, scenario: str) -> tuple[dict[str, str], int]:
+    """Write the inputs, the last actual year beside them, and the integration map.
 
-        nu_cell.value        = f"=MIN({nol_open},{cl(col_idx)}{ti_r})"
-        nu_cell.number_format = NUM_CURRENCY
-        nu_cell.font         = FONT_FORMULA
-        nu_cell.fill         = FILL_FCST
-        nu_cell.alignment    = Alignment(horizontal="right")
+    Returns (cell_refs, next_row): cell_refs maps each key to its absolute cell
+    reference, next_row is where the integrity checks go.
+    """
+    for letter, width in (("A", 52), ("B", 15), ("C", 15), ("D", 86)):
+        ws.column_dimensions[letter].width = width
 
-        nr_cell.value        = f"=MAX(0,{nol_open}-{cl(col_idx)}{nu_r})"
-        nr_cell.number_format = NUM_CURRENCY
-        nr_cell.font         = FONT_FORMULA
-        nr_cell.fill         = FILL_FCST
-        nr_cell.alignment    = Alignment(horizontal="right")
-
-    map_start = nol_memo_row + 6   # memo title + header + 3 data rows + 1 blank = 6 rows ahead
-
-    # ---- Three-Statement Integration Map ----
-    # Self-documenting flow showing how every sheet cross-references the others.
-
-    # Title bar
-    ws.row_dimensions[map_start].height = 20
-    c = ws.cell(row=map_start, column=1)
-    style_cell(c, "Three-Statement Integration Flow",
-               font=FONT_TITLE, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells(f"A{map_start}:C{map_start}")
-
-    map_rows = [
-        # (fill, text)
-        (FILL_SUBHDR, "Assumptions  →  Income Statement"),
-        (FILL_NONE,   "  Each segment grows independently: Txn Rev × (1+txn_growth), "
-                      "NI Rev × (1+ni_growth), Other Rev × (1+other_growth)."),
-        (FILL_NONE,   "  Op. Expenses (ex. SBC) = Revenue × opex_pct  |  "
-                      "SBC = Revenue × sbc_pct  |  D&A = Revenue × da_pct  |  Tax = MAX(OI,0) × tax_rate"),
-        (FILL_SUBHDR, "Income Statement  →  Balance Sheet"),
-        (FILL_NONE,   "  Receivables = IS Revenue × recv_pct"),
-        (FILL_NONE,   "  Payables    = IS Revenue × pay_pct"),
-        (FILL_NONE,   "  Equity      = Prior Equity + IS Net Income"),
-        (FILL_SUBHDR, "Balance Sheet ΔWC  →  Cash Flow"),
-        (FILL_NONE,   "  CFO = IS Net Income + IS SBC + D&A − ΔReceivables + ΔPayables"),
-        (FILL_NONE,   "  Capex = IS Revenue × capex_pct     |     FCF = CFO − Capex"),
-        (FILL_SUBHDR, "Cash Flow FCF  →  Balance Sheet  (closes the model)"),
-        (FILL_NONE,   "  Cash  = MAX( Prior Cash + FCF ,  Minimum Cash Balance )"),
-        (FILL_NONE,   "  Debt  = Prior Debt + MAX( 0 ,  MinCash − (Prior Cash + FCF) )  "
-                      "← revolver plug"),
-    ]
-
-    for offset, (fill, text) in enumerate(map_rows):
-        r = map_start + 1 + offset
-        is_subhdr = fill is FILL_SUBHDR
-        # Subhdr rows: 16pt. Content rows: 15pt (matches user-adjusted layout).
-        ws.row_dimensions[r].height = 16 if is_subhdr else 15
-        c = ws.cell(row=r, column=1)
-        style_cell(c, text,
-                   font=Font(name="Calibri", size=9,
-                             bold=is_subhdr, color=C_BLACK),
-                   fill=fill,
-                   alignment=Alignment(horizontal="left",
-                                       vertical="center",
-                                       indent=0 if is_subhdr else 1,
-                                       wrap_text=True))
-        ws.merge_cells(
-            start_row=r, start_column=1,
-            end_row=r,   end_column=3
+    _apply_title_row(ws, f"{TICKER} Financial Model: Assumptions", 4)
+    style_cell(
+        ws["A2"],
+        f"Scenario: {scenario}.  Yellow cells are inputs.  $ in millions unless noted.  "
+        "WACC must be above terminal growth, or the DCF shows n/a.",
+        font=FONT_NOTE,
+    )
+    for ci, label in enumerate(
+        ["Driver", "Value", f"FY{LAST_ACTUAL_YEAR} actual", "Note"], start=1
+    ):
+        style_cell(
+            ws.cell(row=3, column=ci),
+            label,
+            font=FONT_HDR,
+            fill=FILL_HEADER,
+            alignment=Alignment(horizontal="center", vertical="center"),
         )
 
-    checks_start = map_start + len(map_rows) + 2
-    return cell_refs, checks_start
+    actuals = _fy_actual_formulas(lay)
+    cell_refs: dict[str, str] = {}
+
+    for row, item in enumerate(spec, start=FIRST_ASSUMPTION_ROW):
+        if item is None:
+            continue
+        label, value, is_pct, key = item
+
+        if value is None:
+            _section_header(ws, row, label, 4)
+            continue
+
+        fmt = NUM_PCT if is_pct else _FORMATS.get(key, NUM_CURRENCY)
+        style_cell(ws[f"A{row}"], label, font=FONT_FORMULA)
+        style_cell(
+            ws[f"B{row}"],
+            value,
+            font=FONT_INPUT,
+            fill=FILL_YELLOW,
+            num_format=fmt,
+            alignment=Alignment(horizontal="center"),
+            border=Border(bottom=_THIN),
+        )
+        cell_refs[key] = f"Assumptions!$B${row}"
+        if key in actuals:
+            style_cell(
+                ws[f"C{row}"],
+                actuals[key],
+                font=FONT_FORMULA,
+                num_format=fmt,
+                alignment=Alignment(horizontal="center"),
+            )
+        _limit_input(ws, f"B{row}", *ASSUMPTION_BOUNDS[key], whole=key == "mid_year")
+
+    for key, note in _assumption_notes(cell_refs, lay).items():
+        style_cell(ws[f"D{assumption_rows(spec)[key]}"], note, font=FONT_NOTE)
+    guide_row = assumption_rows(spec)["opex_pct_y2"]  # a long note, over three rows
+    ws.merge_cells(f"D{guide_row}:D{guide_row + 2}")
+    ws[f"D{guide_row}"].alignment = Alignment(wrap_text=True, vertical="top")
+
+    map_start = FIRST_ASSUMPTION_ROW + len(spec) + 1
+    _apply_title_row(ws, "How the Three Statements Connect", 4, row=map_start)
+
+    map_rows = [
+        (True, "Assumptions -> Income Statement"),
+        (False, "Each revenue line grows at its own rate. Costs = revenue x (OpEx % + SBC %)."),
+        (
+            False,
+            "Tax = pre-tax income x tax rate. Pre-tax income = operating income + other income.",
+        ),
+        (True, "Income Statement -> Balance Sheet"),
+        (
+            False,
+            "Receivables and payables = annual revenue x their %. Equity = prior + net income + SBC.",
+        ),
+        (False, "Net other assets = prior + capex - D&A."),
+        (True, "Balance Sheet -> Cash Flow"),
+        (
+            False,
+            "CFO = net income + SBC + D&A + change in receivables and payables. FCF = CFO - capex.",
+        ),
+        (True, "Cash Flow -> Balance Sheet"),
+        (
+            False,
+            "Cash = prior cash + FCF. If that falls below the minimum, corporate debt covers the gap.",
+        ),
+    ]
+    for offset, (is_header, text) in enumerate(map_rows, start=1):
+        r = map_start + offset
+        if is_header:
+            _section_header(ws, r, text, 4)
+        else:
+            style_cell(
+                ws.cell(row=r, column=1),
+                text,
+                font=FONT_FORMULA,
+                alignment=Alignment(horizontal="left", indent=1),
+            )
+            ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
+
+    return cell_refs, map_start + len(map_rows) + 2
 
 
 # ---------------------------------------------------------------------------
-# Sheet 2 — Income Statement
+# Sheet 2: Income Statement
 # ---------------------------------------------------------------------------
-# IS_ROW, BS_ROW, CF_ROW are imported from config.py (single source of truth).
-
-
-def _write_fcst_cell(
-    ws, row: int, col_idx: int, formula: str,
-    bold: bool = False, border=None, num_format: Optional[str] = None
-):
-    """Write a forecast formula cell with standard light-blue styling.
-
-    Convenience wrapper that applies consistent formatting to forecast cells:
-    light-blue background (FILL_FCST), Calibri 10pt black font, right alignment,
-    and currency number format (unless overridden). Used extensively throughout
-    Income Statement, Balance Sheet, and Cash Flow builders.
-
-    Args:
-        ws: openpyxl Worksheet object.
-        row (int): 1-based row number.
-        col_idx (int): 1-based column index.
-        formula (str): Excel formula string (e.g., "=A1+B1").
-        bold (bool): If True, applies bold font weight; default False.
-        border (Border, optional): Border object; default None.
-                                   Common use: BORDER_BOTTOM_MED for subtotal rows.
-        num_format (str, optional): Number format code; default NUM_CURRENCY.
-
-    Returns:
-        Cell: The styled openpyxl cell object.
-    """
-    c = ws.cell(row=row, column=col_idx)
-    c.value        = formula
-    c.font         = Font(name="Calibri", size=10, color=C_BLACK, bold=bold)
-    c.number_format = num_format if num_format else NUM_CURRENCY
-    c.fill         = FILL_FCST
-    c.alignment    = Alignment(horizontal="right")
-    if border:
-        c.border = border
-    return c
-
-
-def _apply_title_row(ws, title: str, last_col_idx: int, row: int = 1) -> None:
-    """Render a branded title bar with dark navy background spanning multiple columns.
-
-    Creates a visually distinct sheet header by merging cells across all data columns,
-    applying white bold text on dark navy background. Used by all seven sheet builders
-    to provide consistent visual hierarchy.
-
-    Args:
-        ws: openpyxl Worksheet object.
-        title (str): Title text to display (e.g., "HOOD - Income Statement").
-        last_col_idx (int): Last column index to span (determines merge range).
-        row (int): Row number for title; default 1.
-
-    Returns:
-        None (modifies worksheet in-place).
-    """
-    ws.row_dimensions[row].height = 22
-    c = ws.cell(row=row, column=1)
-    style_cell(c, title, font=FONT_TITLE, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells(
-        start_row=row, start_column=1, end_row=row, end_column=last_col_idx
-    )
-
-
-def _apply_col_headers(
-    ws, df_columns: list[str], row: int,
-    hist_col_start: int, fcst_years: list[str]
-) -> None:
-    """Write column-period labels for both historical quarters and forecast years.
-
-    Formats headers to visually distinguish historical data from forecast:
-    - Historical columns: dark navy fill, white text
-    - Forecast columns: light blue fill, blue text
-    This color scheme immediately communicates actuals vs. projections to users.
-
-    Args:
-        ws: openpyxl Worksheet object.
-        df_columns (list[str]): Historical column labels from CSV (e.g., ["Q1 2024", "Q2 2024"]).
-        row (int): Row number for headers.
-        hist_col_start (int): 1-based column index where historical data begins.
-        fcst_years (list[str]): Forecast period labels (e.g., ["FY2025E", "FY2026E"]).
-
-    Returns:
-        None (modifies worksheet in-place).
-    """
-    style_cell(ws.cell(row=row, column=1), "",
-               font=FONT_HDR, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="center"))
-    for i, hdr in enumerate(df_columns):
-        c = ws.cell(row=row, column=hist_col_start + i)
-        style_cell(c, hdr, font=FONT_HDR, fill=FILL_HEADER,
-                   alignment=Alignment(horizontal="center"))
-    for i, hdr in enumerate(fcst_years):
-        col_idx = hist_col_start + len(df_columns) + i
-        style_cell(ws.cell(row=row, column=col_idx), hdr,
-                   font=Font(name="Calibri", size=10, color=C_FCST_H, bold=True),
-                   fill=PatternFill("solid", fgColor="C7D8F8"),
-                   alignment=Alignment(horizontal="center"))
-    ws.row_dimensions[row].height = 16
 
 
 def build_income_statement(
-    ws, df_is: pd.DataFrame, cell_refs: dict[str, str], cf_fcst_col_start: int
+    ws, df_is: pd.DataFrame, cell_refs: dict[str, str], lay: Layout, flags: Flags
 ) -> None:
-    """Build the Income Statement sheet with historical actuals and forecast formulas.
+    """Build the Income Statement: quarterly actuals, then four forecast years.
 
-    The Income Statement is the driver for all downstream sheets (BS, CF). All forecast
-    revenues and costs are formulas that derive from the Assumptions sheet, enabling
-    scenario analysis and sensitivity testing.
+    Year 1 revenue grows from the four quarters of the last actual year, one segment
+    at a time. Later years grow from the year before.
 
-    Revenue Growth Strategy:
-      Three independent revenue segments (Transaction, Net Interest, Other) each with
-      separate growth assumptions per year. Y1 forecast uses LTM base * (1 + growth);
-      Y2+ forecasts use prior-year amount * (1 + growth).
+    Total Costs in actuals is the reported total operating expenses, and the line above
+    it is that total less SBC. There is no separate cost of revenue: HOOD's brokerage
+    and transaction costs are part of operating expenses.
 
-    Cost Structure:
-      CRITICAL NOTE - OpEx vs SBC: HOOD's XBRL 'OperatingExpenses' includes SBC.
-      This model SPLITS them for visibility:
-        * "Op. Exp. (ex. SBC)" = reported OpEx - SBC (historically derived)
-        * "Stock-Based Comp." = SBC (directly from XBRL)
-        * Total Operating Costs = sum = reported OpEx (no double-counting)
-      Historical OpEx (ex-SBC) is derived; forecast uses opex_pct assumption (~42%).
-
-    Tax Provision:
-      Tax = MAX(Operating Income, 0) * effective tax rate. NOL carryforward balance
-      is tracked on Assumptions sheet but not modeled as NOL depletion; effective
-      rate is set directly per fiscal year (accounts for NOL usage implicitly).
-
-    Below-the-Line Items:
-      "Below-the-line / Other" = Net Income - Operating Income. Captures corporate
-      interest income, interest expense on debt, and other non-operating items.
-      Derived by subtraction to match NI from audited financials without modeling
-      each component separately.
-
-    Args:
-        ws: openpyxl Worksheet object for Income Statement sheet.
-        df_is (pd.DataFrame): Income Statement CSV data, index=line items, columns=periods.
-        cell_refs (dict): Map of assumption keys to cell references from Assumptions sheet.
-        cf_fcst_col_start (int): First forecast column index on Cash Flow sheet
-                                 (for cross-references in Balance Sheet).
-
-    Returns:
-        None (modifies worksheet in-place).
+    Other Income in actuals is net income less operating income plus tax expense.
     """
+    periods = [*df_is.columns, *FCST_YEARS]
+    total_cols = LABEL_COL + len(periods)
+    _start_statement(ws, f"{TICKER} Income Statement", list(df_is.columns), width=44)
+    R = IS_ROW
 
-    num_hist   = len(df_is.columns)
-    fcst_start = HIST_COL_START + num_hist
-    total_cols = LABEL_COL + num_hist + NUM_FCST_COLS
-
-    ltm_col_indices = list(range(fcst_start - 4, fcst_start))
-    ltm_headers = list(df_is.columns[-4:])
-    ltm_label   = f"LTM base: {ltm_headers[0]} → {ltm_headers[-1]}"
-
-    ws.column_dimensions[cl(LABEL_COL)].width = COL_W_LABEL
-    for ci in range(HIST_COL_START, fcst_start + NUM_FCST_COLS + 1):
-        ws.column_dimensions[cl(ci)].width = COL_W_DATA
-
-    # ---- Title, unit note, col headers ----
-    _apply_title_row(ws, f"{TICKER} — Income Statement", total_cols)
-    style_cell(ws.cell(row=2, column=1), "$ in millions", font=FONT_NOTE)
-    _apply_col_headers(ws, list(df_is.columns), IS_ROW["col_headers"],
-                       HIST_COL_START, FCST_YEARS)
-
-    # Separator rows
-    for sep in ("sep_top", "sep_costs", "sep_oi", "sep_ni"):
-        ws.row_dimensions[IS_ROW[sep]].height = 6
-        for ci in range(1, total_cols + 1):
-            ws.cell(row=IS_ROW[sep], column=ci).fill = FILL_SUBHDR
-
-    # ---- Row labels ----
-    label_spec = [
-        (IS_ROW["Txn Revenue"],        "  Transaction-based Rev",   FONT_FORMULA),
-        (IS_ROW["NI Revenue"],         "  Net Interest Rev",        FONT_FORMULA),
-        (IS_ROW["Other Revenue"],      "  Other Revenue",           FONT_FORMULA),
-        (IS_ROW["Total Revenue"],      "Total Revenue",             FONT_BOLD),
-        (IS_ROW["Cost of Revenue"],    "  Cost of Revenue",         FONT_FORMULA),
-        (IS_ROW["Gross Profit"],       "Gross Profit",              FONT_BOLD),
-        (IS_ROW["Operating Expenses"], "  Op. Exp. (ex. SBC) †",   FONT_FORMULA),
-        (IS_ROW["SBC"],                "  Stock-Based Comp.",       FONT_FORMULA),
-        (IS_ROW["Total Costs"],        "Total Operating Costs",     FONT_BOLD),
-        (IS_ROW["Operating Income"],   "Operating Income",          FONT_BOLD),
-        (IS_ROW["Tax Provision"],      "  Tax Provision",           FONT_FORMULA),
-        (IS_ROW["Other Income"],       "  Other Income",            FONT_FORMULA),
-        (IS_ROW["Net Income"],         "Net Income",                FONT_BOLD),
-        (IS_ROW["EPS"],                "  Diluted EPS",             FONT_FORMULA),
+    labels = [
+        ("Txn Revenue", "  Transaction-based Revenue", False),
+        ("NI Revenue", "  Net Interest Revenue", False),
+        ("Other Revenue", "  Other Revenue", False),
+        ("Total Revenue", "Total Revenue", True),
+        ("Operating Expenses", "  Operating Expenses (ex. SBC)", False),
+        ("SBC", "  Stock-Based Compensation", False),
+        ("Total Costs", "Total Operating Expenses", True),
+        ("Operating Income", "Operating Income", True),
+        ("Other Income", "  Other Income", False),
+        ("Pretax Income", "  Pre-Tax Income", False),
+        ("Tax Provision", "  Tax Expense", False),
+        ("Net Income", "Net Income", True),
+        ("Diluted Shares", "  Diluted Shares (millions)", False),
+        ("EPS", "  Diluted EPS ($)", False),
+        ("Op Margin", "  Operating Margin", False),
+        ("Net Margin", "  Net Margin", False),
+        ("FCF Margin", "  FCF Margin (forecast only)", False),
+        ("SBC Pct", "  SBC % Revenue", False),
+        ("OpEx Pct", "  OpEx % Revenue (ex. SBC)", False),
+        ("Tax Rate", "  Tax % Pre-Tax Income", False),
     ]
-    for sheet_row, label, font in label_spec:
-        c = ws.cell(row=sheet_row, column=LABEL_COL)
-        style_cell(c, label, font=font,
-                   alignment=Alignment(horizontal="left", indent=1))
+    for key, label, bold in labels:
+        _row_label(ws, R[key], label, bold)
+    for key in ("sep_top", "sep_costs", "sep_oi", "sep_ni", "sep_margin", "sep_ltm"):
+        _separator(ws, R[key], total_cols)
+    _section_header(ws, R["margin_header"], "Margin Analysis", total_cols)
 
-    # ---- Historical actuals ----
-    # Raw CSV rows written directly (all except Operating Expenses)
-    hist_map = {
-        IS_ROW["Txn Revenue"]:    "Transaction-based Revenue",
-        IS_ROW["NI Revenue"]:     "Net Interest Revenue",
-        IS_ROW["Other Revenue"]:  "Other Revenue",
-        IS_ROW["Total Revenue"]:  "Total Revenue",
-        IS_ROW["Cost of Revenue"]:"Cost of Revenue",
-        IS_ROW["SBC"]:            "Stock-Based Compensation",
-        IS_ROW["Tax Provision"]:  "Tax Provision",
-        IS_ROW["Net Income"]:     "Net Income",
-    }
-    for sheet_row, csv_label in hist_map.items():
+    # ---- Actuals straight from the CSV ----
+    for key, csv_label in {
+        "Txn Revenue": "Transaction-based Revenue",
+        "NI Revenue": "Net Interest Revenue",
+        "Other Revenue": "Other Revenue",
+        "Total Revenue": "Total Revenue",
+        "SBC": "Stock-Based Compensation",
+        "Total Costs": "Operating Expenses",
+        "Tax Provision": "Tax Provision",
+        "Net Income": "Net Income",
+        "Diluted Shares": "Diluted Shares",
+    }.items():
         if csv_label not in df_is.index:
             continue
-        for hi, col_label in enumerate(df_is.columns):
-            col_idx = HIST_COL_START + hi
-            val = df_is.loc[csv_label, col_label]
-            if pd.notna(val):
-                c = ws.cell(row=sheet_row, column=col_idx)
-                c.value         = val
-                c.number_format = NUM_CURRENCY
-                c.font          = FONT_FORMULA
-                c.alignment     = Alignment(horizontal="right")
+        for period in df_is.columns:
+            value = df_is.loc[csv_label, period]
+            if pd.notna(value):
+                _write_hist_cell(
+                    ws,
+                    f"{lay.inc[period]}{R[key]}",
+                    value,
+                    bold=key in ("Total Revenue", "Total Costs", "Net Income"),
+                    num_format=NUM_SHARES if key == "Diluted Shares" else NUM_CURRENCY,
+                    flag=flags.get((csv_label, period)),
+                )
 
-    # Operating Expenses (ex. SBC): reported OpEx − SBC  (no double-count)
-    if "Operating Expenses" in df_is.index and "Stock-Based Compensation" in df_is.index:
-        for hi, col_label in enumerate(df_is.columns):
-            opex_raw = df_is.loc["Operating Expenses", col_label]
-            sbc_raw  = df_is.loc["Stock-Based Compensation", col_label]
-            if pd.notna(opex_raw) and pd.notna(sbc_raw):
-                c = ws.cell(row=IS_ROW["Operating Expenses"], column=HIST_COL_START + hi)
-                c.value         = opex_raw - sbc_raw
-                c.number_format = NUM_CURRENCY
-                c.font          = FONT_FORMULA
-                c.alignment     = Alignment(horizontal="right")
-
-    # Derived historical rows
-    rev_r  = IS_ROW["Total Revenue"]
-    cogs_r = IS_ROW["Cost of Revenue"]
-    gp_r   = IS_ROW["Gross Profit"]
-    opex_r = IS_ROW["Operating Expenses"]
-    sbc_r  = IS_ROW["SBC"]
-    tot_r  = IS_ROW["Total Costs"]
-    oi_r   = IS_ROW["Operating Income"]
-    tax_r  = IS_ROW["Tax Provision"]
-    ni_r   = IS_ROW["Net Income"]
-    oi_inc_r = IS_ROW["Other Income"]
-
-    for hi in range(num_hist):
-        col_idx = HIST_COL_START + hi
-        letter  = cl(col_idx)
-
-        # Gross Profit = Revenue − Cost of Revenue
-        c = ws.cell(row=gp_r, column=col_idx)
-        c.value         = f"=IF({letter}{cogs_r}=\"\",{letter}{rev_r},{letter}{rev_r}-{letter}{cogs_r})"
-        c.font          = FONT_BOLD
-        c.number_format = NUM_CURRENCY
-        c.alignment     = Alignment(horizontal="right")
-        c.border        = BORDER_BOTTOM_MED
-
-        # Total Operating Costs = OpEx(ex-SBC) + SBC = Total OpEx (correct, no double-count)
-        c = ws.cell(row=tot_r, column=col_idx)
-        c.value         = f"={letter}{opex_r}+{letter}{sbc_r}"
-        c.font          = FONT_BOLD
-        c.number_format = NUM_CURRENCY
-        c.alignment     = Alignment(horizontal="right")
-        c.border        = BORDER_BOTTOM_MED
-
-        # Operating Income = Gross Profit − Total Costs
-        c = ws.cell(row=oi_r, column=col_idx)
-        c.value         = f"={letter}{gp_r}-{letter}{tot_r}"
-        c.font          = FONT_BOLD
-        c.number_format = NUM_CURRENCY
-        c.alignment     = Alignment(horizontal="right")
-        c.border        = BORDER_BOTTOM_MED
-
-        # Other Income = NI − OI − Tax (splits the old BTL plug into components)
-        # If Tax is empty for a period, falls back to NI − OI
-        c = ws.cell(row=oi_inc_r, column=col_idx)
-        c.value         = f"=IF({letter}{tax_r}=\"\",{letter}{ni_r}-{letter}{oi_r},{letter}{ni_r}-{letter}{oi_r}-{letter}{tax_r})"
-        c.font          = FONT_FORMULA
-        c.number_format = NUM_CURRENCY
-        c.alignment     = Alignment(horizontal="right")
-
-    # Bold borders on Total Revenue, Gross Profit, and Net Income
-    for hi in range(num_hist):
-        col_idx = HIST_COL_START + hi
-        ws.cell(row=rev_r,  column=col_idx).border = BORDER_BOTTOM_MED
-        ws.cell(row=gp_r,   column=col_idx).border = BORDER_BOTTOM_MED
-        ws.cell(row=ni_r,   column=col_idx).border = BORDER_BOTTOM_DOUBLE
-
-    # ---- Forecast formulas ----
-    cogs_pct_ref     = cell_refs["cogs_pct"]
-    other_income_ref = cell_refs["other_income"]
-    shares_ref       = cell_refs["shares_diluted"]
-
-    txn_r    = IS_ROW["Txn Revenue"]
-    ni_r_seg = IS_ROW["NI Revenue"]
-    oth_r    = IS_ROW["Other Revenue"]
-
-    ltm_letters = [cl(c) for c in ltm_col_indices]
-    # LTM sums per segment (last 4 quarters)
-    ltm_txn_sum = "+".join(f"{l}{txn_r}"   for l in ltm_letters)
-    ltm_ni_sum  = "+".join(f"{l}{ni_r_seg}" for l in ltm_letters)
-    ltm_oth_sum = "+".join(f"{l}{oth_r}"   for l in ltm_letters)
-
-    for fi in range(NUM_FCST_COLS):
-        col_idx  = fcst_start + fi
-        letter   = cl(col_idx)
-        prev_let = cl(col_idx - 1)
-
-        yr_txn_growth   = cell_refs[f"txn_growth_y{fi + 1}"]
-        yr_ni_growth    = cell_refs[f"ni_growth_y{fi + 1}"]
-        yr_other_growth = cell_refs[f"other_growth_y{fi + 1}"]
-        yr_tax_rate     = cell_refs[f"tax_rate_y{fi + 1}"]
-        yr_opex_pct     = cell_refs[f"opex_pct_y{fi + 1}"]
-        yr_sbc_pct      = cell_refs[f"sbc_pct_y{fi + 1}"]
-
-        # Revenue segments (each independently driven)
-        if fi == 0:
-            txn_f = f"=({ltm_txn_sum})*(1+{yr_txn_growth})"
-            ni_f  = f"=({ltm_ni_sum})*(1+{yr_ni_growth})"
-            oth_f = f"=({ltm_oth_sum})*(1+{yr_other_growth})"
-        else:
-            txn_f = f"={prev_let}{txn_r}*(1+{yr_txn_growth})"
-            ni_f  = f"={prev_let}{ni_r_seg}*(1+{yr_ni_growth})"
-            oth_f = f"={prev_let}{oth_r}*(1+{yr_other_growth})"
-
-        _write_fcst_cell(ws, txn_r,    col_idx, txn_f)
-        _write_fcst_cell(ws, ni_r_seg, col_idx, ni_f)
-        _write_fcst_cell(ws, oth_r,    col_idx, oth_f)
-
-        # Total Revenue = sum of independently-forecast segments
-        _write_fcst_cell(ws, rev_r, col_idx,
-                         f"={letter}{txn_r}+{letter}{ni_r_seg}+{letter}{oth_r}",
-                         bold=True, border=BORDER_BOTTOM_MED)
-
-        # Cost of Revenue = Revenue × cogs_pct
-        _write_fcst_cell(ws, cogs_r, col_idx, f"={letter}{rev_r}*{cogs_pct_ref}")
-
-        # Gross Profit = Revenue − COGS
-        _write_fcst_cell(ws, gp_r, col_idx,
-                         f"={letter}{rev_r}-{letter}{cogs_r}",
-                         bold=True, border=BORDER_BOTTOM_MED)
-
-        # Operating Expenses (ex. SBC) = Revenue × opex_pct (per-year, declining)
-        _write_fcst_cell(ws, opex_r, col_idx, f"={letter}{rev_r}*{yr_opex_pct}")
-
-        # Stock-Based Compensation = Revenue × sbc_pct (per-year, declining)
-        _write_fcst_cell(ws, sbc_r, col_idx, f"={letter}{rev_r}*{yr_sbc_pct}")
-
-        # Total Costs
-        _write_fcst_cell(ws, tot_r, col_idx,
-                         f"={letter}{opex_r}+{letter}{sbc_r}",
-                         bold=True, border=BORDER_BOTTOM_MED)
-
-        # Operating Income = Gross Profit − Total Costs
-        _write_fcst_cell(ws, oi_r, col_idx,
-                         f"={letter}{gp_r}-{letter}{tot_r}",
-                         bold=True, border=BORDER_BOTTOM_MED)
-
-        # Tax Provision = −MAX(OI, 0) × yr_tax_rate
-        _write_fcst_cell(ws, tax_r, col_idx,
-                         f"=-MAX({letter}{oi_r},0)*{yr_tax_rate}")
-
-        # Other Income = corporate interest + non-operating items
-        _write_fcst_cell(ws, oi_inc_r, col_idx, f"={other_income_ref}")
-
-        # Net Income = OI + Tax + Other Income
-        _write_fcst_cell(ws, ni_r, col_idx,
-                         f"={letter}{oi_r}+{letter}{tax_r}+{letter}{oi_inc_r}",
-                         bold=True, border=BORDER_BOTTOM_DOUBLE)
-
-        # EPS = Net Income ($M) / Diluted Shares ($M) -> $ per share
-        _write_fcst_cell(ws, IS_ROW["EPS"], col_idx,
-                         f"={letter}{ni_r}/{shares_ref}",
-                         num_format=NUM_EPS)
-
-    # ---- Margin Analysis section ----
-    ws.row_dimensions[IS_ROW["sep_margin"]].height = 6
-    for ci in range(1, total_cols + 1):
-        ws.cell(row=IS_ROW["sep_margin"], column=ci).fill = FILL_SUBHDR
-
-    c = ws.cell(row=IS_ROW["margin_header"], column=LABEL_COL)
-    style_cell(c, "Margin Analysis",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(start_row=IS_ROW["margin_header"], start_column=1,
-                   end_row=IS_ROW["margin_header"], end_column=total_cols)
-
-    margin_labels = [
-        (IS_ROW["Gross Margin"], "  Gross Margin"),
-        (IS_ROW["Op Margin"],    "  Operating Margin"),
-        (IS_ROW["Net Margin"],   "  Net Margin"),
-        (IS_ROW["FCF Margin"],   "  FCF Margin ‡"),
-        (IS_ROW["SBC Pct"],      "  SBC % Revenue"),
-        (IS_ROW["OpEx Pct"],     "  OpEx % Revenue (ex. SBC)"),
-    ]
-    for sheet_row, label in margin_labels:
-        style_cell(ws.cell(row=sheet_row, column=LABEL_COL), label,
-                   font=FONT_FORMULA,
-                   alignment=Alignment(horizontal="left", indent=1))
-
-    # Historical margins (Gross, Op, Net — FCF requires CF cross-ref)
-    for hi in range(num_hist):
-        col_idx = HIST_COL_START + hi
-        letter  = cl(col_idx)
-
-        c = ws.cell(row=IS_ROW["Gross Margin"], column=col_idx)
-        c.value         = f"=IF({letter}{rev_r}=0,\"\",{letter}{gp_r}/{letter}{rev_r})"
-        c.number_format = NUM_PCT
-        c.font          = FONT_FORMULA
-        c.alignment     = Alignment(horizontal="right")
-
-        c = ws.cell(row=IS_ROW["Op Margin"], column=col_idx)
-        c.value         = f"={letter}{oi_r}/{letter}{rev_r}"
-        c.number_format = NUM_PCT
-        c.font          = FONT_FORMULA
-        c.alignment     = Alignment(horizontal="right")
-
-        c = ws.cell(row=IS_ROW["Net Margin"], column=col_idx)
-        c.value         = f"={letter}{ni_r}/{letter}{rev_r}"
-        c.number_format = NUM_PCT
-        c.font          = FONT_FORMULA
-        c.alignment     = Alignment(horizontal="right")
-
-        c = ws.cell(row=IS_ROW["SBC Pct"], column=col_idx)
-        c.value         = f"={letter}{sbc_r}/{letter}{rev_r}"
-        c.number_format = NUM_PCT
-        c.font          = FONT_FORMULA
-        c.alignment     = Alignment(horizontal="right")
-
-        c = ws.cell(row=IS_ROW["OpEx Pct"], column=col_idx)
-        c.value         = f"={letter}{opex_r}/{letter}{rev_r}"
-        c.number_format = NUM_PCT
-        c.font          = FONT_FORMULA
-        c.alignment     = Alignment(horizontal="right")
-
-    # Forecast margins (all three, including FCF cross-ref)
-    for fi in range(NUM_FCST_COLS):
-        col_idx = fcst_start + fi
-        letter  = cl(col_idx)
-        cf_let  = cl(cf_fcst_col_start + fi)
-
-        _write_fcst_cell(ws, IS_ROW["Gross Margin"], col_idx,
-                         f"={letter}{gp_r}/{letter}{rev_r}",
-                         num_format=NUM_PCT)
-        _write_fcst_cell(ws, IS_ROW["Op Margin"], col_idx,
-                         f"={letter}{oi_r}/{letter}{rev_r}",
-                         num_format=NUM_PCT)
-        _write_fcst_cell(ws, IS_ROW["Net Margin"], col_idx,
-                         f"={letter}{ni_r}/{letter}{rev_r}",
-                         num_format=NUM_PCT)
-        _write_fcst_cell(ws, IS_ROW["FCF Margin"], col_idx,
-                         f"='Cash Flow'!{cf_let}{CF_ROW['FCF']}/{letter}{rev_r}",
-                         num_format=NUM_PCT)
-        _write_fcst_cell(ws, IS_ROW["SBC Pct"], col_idx,
-                         f"={letter}{sbc_r}/{letter}{rev_r}",
-                         num_format=NUM_PCT)
-        _write_fcst_cell(ws, IS_ROW["OpEx Pct"], col_idx,
-                         f"={letter}{opex_r}/{letter}{rev_r}",
-                         num_format=NUM_PCT)
-
-    # ---- LTM Revenue memo (answers "what is the FY2026E revenue base?") ----
-    ws.row_dimensions[IS_ROW["sep_ltm"]].height = 6
-    for ci in range(1, total_cols + 1):
-        ws.cell(row=IS_ROW["sep_ltm"], column=ci).fill = FILL_SUBHDR
-
-    style_cell(ws.cell(row=IS_ROW["LTM Revenue"], column=LABEL_COL),
-               f"  Memo: LTM Revenue ({ltm_headers[0]}–{ltm_headers[-1]})",
-               font=FONT_NOTE,
-               alignment=Alignment(horizontal="left", indent=1))
-
-    # LTM total shown at the FY2026E column so the base is visible alongside Year 1
-    ltm_total_cell = ws.cell(row=IS_ROW["LTM Revenue"], column=fcst_start)
-    ltm_total_cell.value         = f"=SUM({cl(ltm_col_indices[0])}{rev_r}:{cl(ltm_col_indices[-1])}{rev_r})"
-    ltm_total_cell.number_format = NUM_CURRENCY
-    ltm_total_cell.font          = FONT_NOTE
-    ltm_total_cell.fill          = FILL_FCST
-    ltm_total_cell.alignment     = Alignment(horizontal="right")
-
-    # ---- Implied Growth memo row ----
-    style_cell(ws.cell(row=IS_ROW["Implied Growth"], column=LABEL_COL),
-               "  Memo: Implied Revenue Growth % §",
-               font=FONT_NOTE,
-               alignment=Alignment(horizontal="left", indent=1))
-
-    for fi in range(NUM_FCST_COLS):
-        col_idx  = fcst_start + fi
-        letter   = cl(col_idx)
-        prev_let = cl(col_idx - 1)
-
-        if fi == 0:
-            # FY2026E: growth from LTM base (same denominator as the rev_growth assumption)
-            impl_formula = (
-                f"={letter}{rev_r}"
-                f"/SUM({cl(ltm_col_indices[0])}{rev_r}"
-                f":{cl(ltm_col_indices[-1])}{rev_r})-1"
+    for period in df_is.columns:
+        L = lay.inc[period]
+        if df_is.loc[["Operating Expenses", "Stock-Based Compensation"], period].notna().all():
+            _write_hist_cell(
+                ws,
+                f"{L}{R['Operating Expenses']}",
+                f"={L}{R['Total Costs']}-{L}{R['SBC']}",
             )
-        else:
-            impl_formula = f"={letter}{rev_r}/{prev_let}{rev_r}-1"
-
-        c = ws.cell(row=IS_ROW["Implied Growth"], column=col_idx)
-        c.value         = impl_formula
-        c.number_format = NUM_PCT
-        c.font          = FONT_NOTE
-        c.fill          = FILL_FCST
-        c.alignment     = Alignment(horizontal="right")
-
-    # ---- Footer notes ----
-    note_row = IS_ROW["Implied Growth"] + 1
-
-    notes = [
-        "§ FY2026E = Total Rev / LTM Total Rev - 1. FY2027E-FY2029E = current / prior year - 1. "
-        "Total revenue growth reflects the weighted-average of independently-driven segment "
-        "growth rates (Transaction, Net Interest, Other).",
-
-        f"* LTM Revenue ({ltm_label}) is the annualized base for FY2026E. "
-        "Revenue Growth % applies to this 12-month total, not to any single quarter.",
-
-        "‡ FCF Margin historical: not shown (CF covers fewer periods than IS). "
-        "FCF Margin forecast cross-references the Cash Flow sheet.",
-
-        "† Op. Exp. (ex. SBC): HOOD's reported OperatingExpenses XBRL tag includes SBC. "
-        "Historical values shown here are reported OpEx minus SBC to avoid double-counting. "
-        "Forecast OpEx % steps down per year (42% to 37%) reflecting operating leverage.",
-
-        "** EPS = Net Income ($M) / Diluted Shares Outstanding ($M). "
-        "Forecast only; historical EPS not extracted from XBRL.",
-
-        "Other Income: Historical = NI - OI - Tax (derived). Forecast = flat assumption "
-        "(primarily corporate interest income on cash balance).",
-
-        "Cost of Revenue: transaction rebates, clearing costs, and execution costs. "
-        "If XBRL data unavailable for early periods, Gross Profit defaults to Total Revenue.",
-    ]
-    for note_text in notes:
-        style_cell(ws.cell(row=note_row, column=1), note_text, font=FONT_NOTE)
-        note_row += 1
-
-
-# ---------------------------------------------------------------------------
-# Sheets 3 & 4 — Balance Sheet and Cash Flow
-# ---------------------------------------------------------------------------
-
-def _write_hist_rows(ws, df: pd.DataFrame, rows: list) -> None:
-    """Write historical actuals from a DataFrame into the worksheet.
-
-    Iterates over rows — a list of (display_label, is_bold, csv_label) tuples —
-    and writes each label into the label column starting at sheet row 4,
-    then populates historical data values from df (indexed by csv_label) across
-    the historical data columns, applying alternating grey/white fill and bold
-    styling for subtotal rows.
-    """
-    for row_offset, (disp, is_bold, csv_label) in enumerate(rows):
-        sheet_row = 4 + row_offset
-        font = FONT_BOLD if is_bold else FONT_FORMULA
-
-        style_cell(ws.cell(row=sheet_row, column=LABEL_COL), disp, font=font,
-                   alignment=Alignment(horizontal="left", indent=1))
-        ws.cell(row=sheet_row, column=LABEL_COL).fill = (
-            FILL_SUBHDR if is_bold else
-            (FILL_GREY if row_offset % 2 == 0 else FILL_NONE)
+        _write_hist_cell(
+            ws,
+            f"{L}{R['Other Income']}",
+            f"={L}{R['Net Income']}-{L}{R['Operating Income']}+{L}{R['Tax Provision']}",
         )
 
+    # ---- Forecast drivers ----
+    for i, period in enumerate(FCST_YEARS, start=1):
+        L, prev = lay.inc[period], lay.inc[prev_period(period)]
+
+        def put(key: str, formula: str, **style) -> None:
+            _write_fcst_cell(ws, f"{L}{R[key]}", formula, **style)
+
+        for key, driver in (
+            ("Txn Revenue", "txn"),
+            ("NI Revenue", "ni"),
+            ("Other Revenue", "other"),
+        ):
+            base = (
+                f"SUM({lay.inc[BASE_QUARTERS[0]]}{R[key]}:{lay.inc[OPENING]}{R[key]})"
+                if i == 1
+                else f"{prev}{R[key]}"
+            )
+            put(key, f"={base}*(1+{cell_refs[f'{driver}_growth_y{i}']})")
+        put(
+            "Total Revenue",
+            f"=SUM({L}{R['Txn Revenue']}:{L}{R['Other Revenue']})",
+            bold=True,
+        )
+        put("Operating Expenses", f"={L}{R['Total Revenue']}*{cell_refs[f'opex_pct_y{i}']}")
+        put("SBC", f"={L}{R['Total Revenue']}*{cell_refs[f'sbc_pct_y{i}']}")
+        put("Total Costs", f"={L}{R['Operating Expenses']}+{L}{R['SBC']}", bold=True)
+        put("Other Income", f"={cell_refs['other_income']}")
+        put("Tax Provision", f"=MAX({L}{R['Pretax Income']},0)*{cell_refs[f'tax_rate_y{i}']}")
+        put(
+            "Net Income",
+            f"={L}{R['Pretax Income']}-{L}{R['Tax Provision']}",
+            bold=True,
+        )
+        put("Diluted Shares", f"={cell_refs['shares_diluted']}", num_format=NUM_SHARES)
+        put(
+            "FCF Margin",
+            f"={lay.cf_ref(period, 'FCF')}/{L}{R['Total Revenue']}",
+            num_format=NUM_PCT,
+        )
+        growth_base = f"{L}{R['LTM Revenue']}" if i == 1 else f"{prev}{R['Total Revenue']}"
+        put("Implied Growth", f"={L}{R['Total Revenue']}/{growth_base}-1", num_format=NUM_PCT)
+
+    # ---- Rows with the same formula in actuals and forecast ----
+    for period in periods:
+        L = lay.inc[period]
+        write = _writer(period)
+        write(
+            ws,
+            f"{L}{R['Operating Income']}",
+            f"={L}{R['Total Revenue']}-{L}{R['Total Costs']}",
+            bold=True,
+        )
+        write(ws, f"{L}{R['Pretax Income']}", f"={L}{R['Operating Income']}+{L}{R['Other Income']}")
+        write(
+            ws,
+            f"{L}{R['EPS']}",
+            f'=IF(ISNUMBER({L}{R["Diluted Shares"]}),{L}{R["Net Income"]}/{L}{R["Diluted Shares"]},"")',
+            num_format=NUM_EPS,
+        )
+        for key, top, bottom in (
+            ("Op Margin", "Operating Income", "Total Revenue"),
+            ("Net Margin", "Net Income", "Total Revenue"),
+            ("SBC Pct", "SBC", "Total Revenue"),
+            ("OpEx Pct", "Operating Expenses", "Total Revenue"),
+            ("Tax Rate", "Tax Provision", "Pretax Income"),
+        ):
+            write(ws, f"{L}{R[key]}", f"={L}{R[top]}/{L}{R[bottom]}", num_format=NUM_PCT)
+
+    # ---- Year 1 revenue base ----
+    _row_label(ws, R["LTM Revenue"], f"  Memo: FY{LAST_ACTUAL_YEAR} Revenue (base for year 1)")
+    _row_label(ws, R["Implied Growth"], "  Memo: Total Revenue Growth %")
+    _write_fcst_cell(
+        ws,
+        f"{lay.inc[FCST_YEARS[0]]}{R['LTM Revenue']}",
+        f"=SUM({lay.inc[BASE_QUARTERS[0]]}{R['Total Revenue']}:"
+        f"{lay.inc[OPENING]}{R['Total Revenue']})",
+    )
+
+    _total_lines(
+        ws,
+        {
+            R["Total Revenue"]: BORDER_TOTAL,
+            R["Total Costs"]: BORDER_TOTAL,
+            R["Operating Income"]: BORDER_TOTAL,
+            R["Net Income"]: BORDER_GRAND_TOTAL,
+        },
+        total_cols,
+    )
+    _footnotes(
+        ws,
+        R["Implied Growth"] + 2,
+        [
+            "Total Operating Expenses is the reported total. It already holds brokerage and transaction "
+            "costs, so there is no cost of revenue line to subtract.",
+            "Tax Expense is positive when it lowers net income. Q4 2024 is negative: a $369M deferred tax "
+            "benefit from releasing most of the valuation allowance.",
+            "Other Income in actuals = net income - operating income + tax expense.",
+            "Q1 2023 SBC includes a $485M charge for the cancelled 2021 Founders Award.",
+            *_flag_notes(flags, "estimated"),
+        ],
+        NOTE_COLS,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sheets 3 & 4: Balance Sheet and Cash Flow
+# ---------------------------------------------------------------------------
+
+
+def _write_hist_rows(
+    ws, df: pd.DataFrame, rows: list, letters: dict[str, str], flags: Flags
+) -> None:
+    """Write row labels and actuals. rows is a list of (sheet_row, label, is_bold, csv_label)."""
+    for sheet_row, label, is_bold, csv_label in rows:
+        _row_label(ws, sheet_row, label, is_bold)
         if csv_label not in df.index:
             continue
-        for hi, col_label in enumerate(df.columns):
-            val = df.loc[csv_label, col_label]
-            c = ws.cell(row=sheet_row, column=HIST_COL_START + hi)
-            c.fill = FILL_GREY if row_offset % 2 == 0 else FILL_NONE
-            if pd.notna(val):
-                c.value         = val
-                c.number_format = NUM_CURRENCY
-                c.font          = font
-                c.alignment     = Alignment(horizontal="right")
-                if is_bold:
-                    c.border = BORDER_BOTTOM_MED
+        for period in df.columns:
+            value = df.loc[csv_label, period]
+            if pd.notna(value):
+                _write_hist_cell(
+                    ws,
+                    f"{letters[period]}{sheet_row}",
+                    value,
+                    bold=is_bold,
+                    flag=flags.get((csv_label, period)),
+                )
 
 
 def build_balance_sheet(
-    ws,
-    df_bs: pd.DataFrame,
-    cell_refs: dict[str, str],
-    is_fcst_col_start: int,
-    cf_fcst_col_start: int,
+    ws, df_bs: pd.DataFrame, cell_refs: dict[str, str], lay: Layout, flags: Flags
 ) -> None:
-    """Build the Balance Sheet with historical actuals and 4-year forecast.
+    """Build the Balance Sheet: actuals, then four forecast years.
 
-    Integrates with Income Statement (revenue) and Cash Flow (free cash flow) via
-    cross-sheet formulas. Implements a simplified financial model with a draw-only
-    revolver (debt) that increases when cash flows fall short of minimum threshold.
+    Forecast:
+      Cash              = prior cash + FCF, floored at the minimum balance
+      Receivables       = annual revenue x recv_pct
+      Payables          = annual revenue x pay_pct
+      Net Other Assets  = prior + capex - D&A
+      Securities Loaned = flat. Its matching assets sit in Net Other Assets.
+      Corporate Debt    = prior + whatever is needed to hold the minimum cash balance
+      Equity            = prior + net income + SBC. No buybacks or dividends.
 
-    Forecast Drivers:
-      Cash = MAX(prev_cash + FCF, min_cash) - floored at minimum cash buffer;
-             if cash_raw falls below min_cash, revolver is drawn.
-      Receivables = IS Revenue * recv_pct assumption
-      Payables = IS Revenue * pay_pct assumption
-      Total Debt = MAX(min_debt, MIN(max_debt,
-                       prev_debt + MAX(0, min_cash - cash_raw)))
-                   Draw-only revolver: only increases, bounded by [min, max]
-      Equity = prior Equity + Net Income
-               Assumption: zero dividends/buybacks - all earnings retained
+    Each line comes from its own driver. None is solved to make the sheet balance, so
+    Assets - Liabilities - Equity = 0 tests the cash flow statement against it.
 
-    Circular Reference Guard:
-      WARNING: If interest expense ever becomes debt-dependent (e.g., interest =
-      Debt * rate flowing into IS), this model will have a circular reference.
-      Current design avoids this by using a flat other_income assumption that
-      does NOT depend on debt balance.
-
-    Balance Sheet Check (Partial):
-      Verifies partial assets vs liabilities+equity (non-zero difference due to
-      excluded items like custodial assets, deferred taxes, intangibles).
-
-    Args:
-        ws: openpyxl Worksheet object for Balance Sheet sheet.
-        df_bs (pd.DataFrame): Balance Sheet CSV data, index=line items, columns=periods.
-        cell_refs (dict): Map of assumption keys to cell references.
-        is_fcst_col_start (int): First forecast column index on Income Statement.
-        cf_fcst_col_start (int): First forecast column index on Cash Flow.
-
-    Returns:
-        None (modifies worksheet in-place).
+    Interest does not depend on debt, which keeps the model free of circular links.
     """
-    num_hist      = len(df_bs.columns)
-    bs_fcst_start = HIST_COL_START + num_hist
-    total_cols    = LABEL_COL + num_hist + NUM_FCST_COLS
+    total_cols = LABEL_COL + len(df_bs.columns) + NUM_FCST_COLS
+    _start_statement(ws, f"{TICKER} Balance Sheet", list(df_bs.columns), width=44)
+    R = BS_ROW
 
-    ws.column_dimensions[cl(LABEL_COL)].width = COL_W_LABEL
-    for ci in range(HIST_COL_START, bs_fcst_start + NUM_FCST_COLS + 1):
-        ws.column_dimensions[cl(ci)].width = COL_W_DATA
-
-    _apply_title_row(ws, f"{TICKER} — Balance Sheet", total_cols)
-    style_cell(ws.cell(row=2, column=1), "$ in millions", font=FONT_NOTE)
-    _apply_col_headers(ws, list(df_bs.columns), 3, HIST_COL_START, FCST_YEARS)
-
-    rows = [
-        ("Cash & Cash Equivalents", True,  "Cash & Cash Equivalents"),
-        ("  Restricted Cash",       False, "Restricted Cash"),
-        ("  Receivables & Settlement Assets", False, "Receivables"),
-        ("  Payables",              False, "Payables"),
-        ("Total Debt",              True,  "Total Debt"),
-        ("Stockholders' Equity",    True,  "Stockholders' Equity"),
-    ]
-    _write_hist_rows(ws, df_bs, rows)
-
-    # ---- Forecast formulas ----
-    recv_pct    = cell_refs["recv_pct"]
-    pay_pct     = cell_refs["pay_pct"]
-    min_cash    = cell_refs["min_cash"]
-    min_debt    = cell_refs["min_debt"]
-
-    rev_is_r = IS_ROW["Total Revenue"]
-    ni_is_r  = IS_ROW["Net Income"]
-
-    for fi in range(NUM_FCST_COLS):
-        bs_col   = bs_fcst_start + fi
-        prev_let = cl(bs_col - 1)
-        is_let   = cl(is_fcst_col_start + fi)
-        cf_let   = cl(cf_fcst_col_start + fi)
-
-        is_rev  = f"'Income Statement'!{is_let}{rev_is_r}"
-        is_ni   = f"'Income Statement'!{is_let}{ni_is_r}"
-        fcf_ref = f"'Cash Flow'!{cf_let}{CF_ROW['FCF']}"
-
-        # cash_raw: prior cash + this year's FCF
-        cash_raw = f"({prev_let}{BS_ROW['Cash']}+{fcf_ref})"
-
-        # Cash = MAX(cash_raw, min_cash)  — floored at minimum cash buffer
-        _write_fcst_cell(ws, BS_ROW["Cash"], bs_col,
-                         f"=MAX({cash_raw},{min_cash})",
-                         bold=True, border=BORDER_BOTTOM_MED)
-
-        # Restricted Cash: flat
-        _write_fcst_cell(ws, BS_ROW["Restricted Cash"], bs_col,
-                         f"={prev_let}{BS_ROW['Restricted Cash']}")
-
-        # Receivables = Revenue × recv_pct
-        _write_fcst_cell(ws, BS_ROW["Receivables"], bs_col, f"={is_rev}*{recv_pct}")
-
-        # Payables = Revenue × pay_pct
-        _write_fcst_cell(ws, BS_ROW["Payables"], bs_col, f"={is_rev}*{pay_pct}")
-
-        # Total Debt = draw-only revolver (never repays)
-        # Draw when cash_raw < min_cash; floored at min_debt.
-        # No max_debt cap — avoids phantom paydowns when historical debt
-        # (dominated by securities-lending collateral) exceeds the cap.
-        _write_fcst_cell(ws, BS_ROW["Total Debt"], bs_col,
-                         f"=MAX({min_debt},"
-                         f"{prev_let}{BS_ROW['Total Debt']}+MAX(0,{min_cash}-{cash_raw}))",
-                         bold=True, border=BORDER_BOTTOM_MED)
-
-        # Equity = prior Equity + Net Income
-        # Assumption: zero dividends / buybacks — all earnings retained.
-        # Add a share-repurchase row and subtract from Equity if this changes.
-        _write_fcst_cell(ws, BS_ROW["Equity"], bs_col,
-                         f"={prev_let}{BS_ROW['Equity']}+{is_ni}",
-                         bold=True, border=BORDER_BOTTOM_MED)
-
-    # ---- Balance Sheet Check (partial) ----
-    # Separator
-    ws.row_dimensions[BS_ROW["sep_check"]].height = 6
-    for ci in range(1, total_cols + 1):
-        ws.cell(row=BS_ROW["sep_check"], column=ci).fill = FILL_SUBHDR
-
-    # Check header
-    c = ws.cell(row=BS_ROW["check_header"], column=LABEL_COL)
-    style_cell(c, "Balance Sheet Check (Partial)",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(start_row=BS_ROW["check_header"], start_column=1,
-                   end_row=BS_ROW["check_header"], end_column=total_cols)
-
-    # Check row labels
-    check_label_spec = [
-        (BS_ROW["Partial Assets"], "  Partial Assets (Cash + Restricted + Recv)"),
-        (BS_ROW["Partial LE"],     "  Partial L+E (Pay + Debt + Equity)"),
-        (BS_ROW["Check"],          "  Difference (non-zero = excluded items)"),
-    ]
-    for sheet_row, label in check_label_spec:
-        style_cell(ws.cell(row=sheet_row, column=LABEL_COL), label,
-                   font=FONT_BOLD if sheet_row == BS_ROW["Check"] else FONT_FORMULA,
-                   alignment=Alignment(horizontal="left", indent=1))
-
-    # Check formulas — all data columns (historical + forecast)
-    total_data_cols = num_hist + NUM_FCST_COLS
-    for ci_idx in range(total_data_cols):
-        col_idx  = HIST_COL_START + ci_idx
-        let      = cl(col_idx)
-        is_fcst  = ci_idx >= num_hist
-        fill     = FILL_FCST if is_fcst else FILL_NONE
-
-        cr = BS_ROW["Cash"]
-        rr = BS_ROW["Restricted Cash"]
-        rv = BS_ROW["Receivables"]
-        py = BS_ROW["Payables"]
-        dt = BS_ROW["Total Debt"]
-        eq = BS_ROW["Equity"]
-
-        for check_r, formula in [
-            (BS_ROW["Partial Assets"], f"={let}{cr}+{let}{rr}+{let}{rv}"),
-            (BS_ROW["Partial LE"],     f"={let}{py}+{let}{dt}+{let}{eq}"),
-            (BS_ROW["Check"],
-             f"={let}{BS_ROW['Partial Assets']}-{let}{BS_ROW['Partial LE']}"),
-        ]:
-            c = ws.cell(row=check_r, column=col_idx)
-            c.value         = formula
-            c.number_format = NUM_CURRENCY
-            c.font          = FONT_BOLD if check_r == BS_ROW["Check"] else FONT_FORMULA
-            c.fill          = fill
-            c.alignment     = Alignment(horizontal="right")
-            if check_r == BS_ROW["Check"]:
-                c.border = BORDER_BOTTOM_MED
-
-    note_row = BS_ROW["Check"] + 1
-    style_cell(ws.cell(row=note_row, column=1),
-               "* BS Check excludes custodial crypto assets, goodwill, deferred taxes, "
-               "and other items not in XBRL extract. Non-zero gap = unexplained by modeled items. "
-               "Debt forecast = flat + revolver draw when FCF would push cash below minimum balance.",
-               font=FONT_NOTE)
-
-    # ---- Prominent debt mechanics note (Task #20) ----
-    ws.row_dimensions[BS_ROW["debt_note"]].height = 48
-    c = ws.cell(row=BS_ROW["debt_note"], column=LABEL_COL)
-    c.value = (
-        "Total Debt now excludes securities-lending collateral liabilities (fixed in v2). "
-        "Historical debt = long-term borrowings + convertible notes only. "
-        "Forecast 'Total Debt' models a corporate revolver plug: "
-        "draws when FCF would push cash below the minimum balance."
-    )
-    c.font      = Font(name="Calibri", size=9, color="7F3F00", bold=True)
-    c.fill      = PatternFill("solid", fgColor="FFF2CC")   # light amber warning
-    c.alignment = Alignment(wrap_text=True, vertical="top")
-    ws.merge_cells(
-        start_row=BS_ROW["debt_note"], start_column=1,
-        end_row=BS_ROW["debt_note"],   end_column=total_cols
+    _write_hist_rows(
+        ws,
+        df_bs,
+        [
+            (R["Cash"], "Cash & Cash Equivalents", True, "Cash & Cash Equivalents"),
+            (R["Restricted Cash"], "  Restricted Cash", False, "Restricted Cash"),
+            (R["Receivables"], "  Receivables from Brokers", False, "Receivables"),
+            (R["Net Other Assets"], "  Net Other Assets", False, ""),
+            (R["Payables"], "  Accounts Payable & Accrued", False, "Payables"),
+            (
+                R["Securities Loaned"],
+                "  Securities Loaned (customer collateral)",
+                False,
+                "Securities Loaned",
+            ),
+            (R["Corporate Debt"], "Corporate Debt", True, "Corporate Debt"),
+            (R["Equity"], "Stockholders' Equity", True, "Stockholders' Equity"),
+        ],
+        lay.bal,
+        flags,
     )
 
-    # ---- Credit Metrics section (Task #18) ----
-    # EBITDA proxy = Operating Income + SBC  (D&A not separately available in XBRL)
-    # Debt/EBITDA and Net Debt/EBITDA cross-reference IS for OI and SBC.
-    # is_hist_offset: IS has more historical quarters than BS due to earlier XBRL coverage.
-    # Computed dynamically so credit metric columns stay aligned even if extraction changes.
-    is_hist_offset = is_fcst_col_start - bs_fcst_start
-    assert is_hist_offset >= 0, (
-        f"IS must have >= BS historical quarters; got is_hist_offset={is_hist_offset}. "
-        "Check CSV column counts."
+    assets = [R[k] for k in ("Cash", "Restricted Cash", "Receivables")]
+    liabilities = [R[k] for k in ("Payables", "Securities Loaned", "Corporate Debt", "Equity")]
+
+    for period in df_bs.columns:
+        L = lay.bal[period]
+        known = ",".join(f"{L}{r}" for r in assets + liabilities)
+        _write_hist_cell(
+            ws,
+            f"{L}{R['Net Other Assets']}",
+            f"=IF(COUNT({known})=7,SUM({L}{liabilities[0]}:{L}{liabilities[-1]})"
+            f'-SUM({L}{assets[0]}:{L}{assets[-1]}),"")',
+        )
+
+    for period in FCST_YEARS:
+        L, prev = lay.bal[period], lay.bal[prev_period(period)]
+        rev = lay.is_ref(period, "Total Revenue")
+        cash_raw = f"({prev}{R['Cash']}+{lay.cf_ref(period, 'FCF')})"
+        min_cash = cell_refs["min_cash"]
+
+        def put(key: str, formula: str, **style) -> None:
+            _write_fcst_cell(ws, f"{L}{R[key]}", formula, **style)
+
+        put("Cash", f"=MAX({cash_raw},{min_cash})", bold=True)
+        put("Restricted Cash", f"={prev}{R['Restricted Cash']}")
+        put("Receivables", f"={rev}*{cell_refs['recv_pct']}")
+        put(
+            "Net Other Assets",
+            f"={prev}{R['Net Other Assets']}"
+            f"+{lay.cf_ref(period, 'Capex')}-{lay.cf_ref(period, 'DA')}",
+        )
+        put("Payables", f"={rev}*{cell_refs['pay_pct']}")
+        put("Securities Loaned", f"={prev}{R['Securities Loaned']}")
+        put(
+            "Corporate Debt",
+            f"={prev}{R['Corporate Debt']}+MAX(0,{min_cash}-{cash_raw})",
+            bold=True,
+        )
+        put(
+            "Equity",
+            f"={prev}{R['Equity']}+{lay.is_ref(period, 'Net Income')}+{lay.is_ref(period, 'SBC')}",
+            bold=True,
+        )
+
+    # ---- Balance check ----
+    _separator(ws, R["sep_check"], total_cols)
+    _section_header(ws, R["check_header"], "Balance Check (forecast)", total_cols)
+    _row_label(ws, R["Total Assets"], "  All Cash + Receivables + Net Other Assets")
+    _row_label(ws, R["Total LE"], "  Liabilities + Equity")
+    _row_label(ws, R["Check"], "Assets - Liabilities - Equity", True)
+    for period in FCST_YEARS:
+        L = lay.bal[period]
+        _write_fcst_cell(
+            ws, f"{L}{R['Total Assets']}", f"=SUM({L}{R['Cash']}:{L}{R['Net Other Assets']})"
+        )
+        _write_fcst_cell(ws, f"{L}{R['Total LE']}", f"=SUM({L}{R['Payables']}:{L}{R['Equity']})")
+        _write_fcst_cell(
+            ws,
+            f"{L}{R['Check']}",
+            f"=ROUND({L}{R['Total Assets']}-{L}{R['Total LE']},6)",
+            bold=True,
+            num_format=NUM_CHECK,
+        )
+    first, last = lay.bal[FCST_YEARS[0]], lay.bal[FCST_YEARS[-1]]
+    _pass_fail_format(ws, f"{first}{R['Check']}:{last}{R['Check']}", f"{first}{R['Check']}")
+
+    # ---- Credit metrics on trailing-twelve-month EBITDA ----
+    _separator(ws, R["sep_credit"], total_cols)
+    _section_header(ws, R["credit_header"], "Credit Metrics", total_cols)
+    _row_label(ws, R["EBITDA"], "  Adj. EBITDA, trailing 12 months")
+    _row_label(ws, R["Debt_EBITDA"], "  Corporate Debt / EBITDA")
+    _row_label(ws, R["NetDebt_EBITDA"], "  Net Debt / EBITDA (negative = net cash)")
+
+    for period in [*df_bs.columns, *FCST_YEARS]:
+        L = lay.bal[period]
+        if period in FCST_YEARS:
+            window = [period]
+        else:
+            window = trailing_year(period)
+            if not all(q in lay.inc and q in lay.cash for q in window):
+                continue
+        write, debt = _writer(period), f"{L}{R['Corporate Debt']}"
+        write(
+            ws,
+            f"{L}{R['EBITDA']}",
+            f"={lay.is_sum(window, 'Operating Income')}+{lay.is_sum(window, 'SBC')}"
+            f"+{lay.cf_sum(window, 'DA')}",
+        )
+        write(
+            ws,
+            f"{L}{R['Debt_EBITDA']}",
+            f'=IF(ISNUMBER({debt}),{debt}/{L}{R["EBITDA"]},"")',
+            num_format=NUM_MULT,
+        )
+        write(
+            ws,
+            f"{L}{R['NetDebt_EBITDA']}",
+            f'=IF(ISNUMBER({debt}),({debt}-{L}{R["Cash"]})/{L}{R["EBITDA"]},"")',
+            num_format=NUM_MULT,
+        )
+
+    _total_lines(ws, {R["Equity"]: BORDER_TOTAL, R["Check"]: BORDER_GRAND_TOTAL}, total_cols)
+    _footnotes(
+        ws,
+        R["note"],
+        [
+            "Net Other Assets is everything else on the reported balance sheet, net: segregated cash, user "
+            "receivables, securities borrowed and fixed assets, less user payables and other liabilities. "
+            "It is a residual in actuals. In the forecast it moves only with capex - D&A.",
+            "Adj. EBITDA = operating income + SBC + D&A. Actuals use four quarters, so they compare with the "
+            "annual forecast. Blank where fewer than four quarters of D&A are in the data.",
+            "FY2025 Adj. EBITDA is $2,485M here and $2,522M in Robinhood's release. Theirs adds back $32M of "
+            "interest on credit facilities, which I leave in net interest revenue, and includes $14M of other "
+            "income, less a $9M unrealized gain.",
+            "Corporate Debt is the Credit Card Funding Trust balance. There were no borrowings on the revolving "
+            "credit facilities at year end. The line draws only if cash would fall below the minimum.",
+            "Securities Loaned is cash collateral owed back to borrowers of customer stock. It is not "
+            "corporate debt and is not in net debt.",
+            *_flag_notes(flags, "forward_filled"),
+        ],
+        NOTE_COLS,
     )
-
-    ws.row_dimensions[BS_ROW["sep_credit"]].height = 6
-    for ci in range(1, total_cols + 1):
-        ws.cell(row=BS_ROW["sep_credit"], column=ci).fill = FILL_SUBHDR
-
-    c = ws.cell(row=BS_ROW["credit_header"], column=LABEL_COL)
-    style_cell(c, "Credit Metrics",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(start_row=BS_ROW["credit_header"], start_column=1,
-                   end_row=BS_ROW["credit_header"],   end_column=total_cols)
-
-    credit_labels = [
-        (BS_ROW["EBITDA"],         "  Adj. EBITDA (OI + SBC + D&A) †"),
-        (BS_ROW["Debt_EBITDA"],    "  Total Debt / EBITDA"),
-        (BS_ROW["NetDebt_EBITDA"], "  Net Debt / EBITDA"),
-    ]
-    for sheet_row, label in credit_labels:
-        style_cell(ws.cell(row=sheet_row, column=LABEL_COL), label,
-                   font=FONT_FORMULA,
-                   alignment=Alignment(horizontal="left", indent=1))
-
-    oi_is_r  = IS_ROW["Operating Income"]
-    sbc_is_r = IS_ROW["SBC"]
-
-    da_cf_r = CF_ROW["DA"]  # D&A row on Cash Flow sheet (now has historical data from XBRL)
-
-    # Historical credit metrics: cross-reference IS hist columns
-    for bi in range(num_hist):
-        bs_col  = HIST_COL_START + bi
-        bs_let  = cl(bs_col)
-        is_col  = HIST_COL_START + bi + is_hist_offset
-        is_let  = cl(is_col)
-        # CF has same column count as BS, so use bs_col for CF cross-ref
-        cf_let  = cl(bs_col)
-
-        # Adj. EBITDA = OI + SBC + D&A (D&A now extracted from XBRL for historical periods)
-        ebitda_f = (f"='Income Statement'!{is_let}{oi_is_r}"
-                    f"+'Income Statement'!{is_let}{sbc_is_r}"
-                    f"+IF(ISNUMBER('Cash Flow'!{cf_let}{da_cf_r}),'Cash Flow'!{cf_let}{da_cf_r},0)")
-
-        c = ws.cell(row=BS_ROW["EBITDA"], column=bs_col)
-        c.value = ebitda_f;  c.number_format = NUM_CURRENCY
-        c.font  = FONT_FORMULA;  c.alignment = Alignment(horizontal="right")
-
-        for credit_r, fmt, formula in [
-            (BS_ROW["Debt_EBITDA"],
-             NUM_MULT,
-             f"=IF(ISNUMBER({bs_let}{BS_ROW['Total Debt']}),"
-             f"{bs_let}{BS_ROW['Total Debt']}/{bs_let}{BS_ROW['EBITDA']},\"-\")"),
-            (BS_ROW["NetDebt_EBITDA"],
-             NUM_MULT,
-             f"=IF(ISNUMBER({bs_let}{BS_ROW['Total Debt']}),"
-             f"({bs_let}{BS_ROW['Total Debt']}-{bs_let}{BS_ROW['Cash']})/{bs_let}{BS_ROW['EBITDA']},\"-\")"),
-        ]:
-            c = ws.cell(row=credit_r, column=bs_col)
-            c.value = formula;  c.number_format = fmt
-            c.font  = FONT_FORMULA;  c.alignment = Alignment(horizontal="right")
-
-    # Forecast credit metrics
-    for fi in range(NUM_FCST_COLS):
-        bs_col = bs_fcst_start + fi
-        bs_let = cl(bs_col)
-        is_let = cl(is_fcst_col_start + fi)
-
-        cf_da_ref = f"'Cash Flow'!{cl(cf_fcst_col_start + fi)}{CF_ROW['DA']}"
-        ebitda_f = (f"='Income Statement'!{is_let}{oi_is_r}"
-                    f"+'Income Statement'!{is_let}{sbc_is_r}"
-                    f"+{cf_da_ref}")
-
-        _write_fcst_cell(ws, BS_ROW["EBITDA"], bs_col, ebitda_f)
-        _write_fcst_cell(ws, BS_ROW["Debt_EBITDA"], bs_col,
-                         f"={bs_let}{BS_ROW['Total Debt']}/{bs_let}{BS_ROW['EBITDA']}",
-                         num_format=NUM_MULT)
-        _write_fcst_cell(ws, BS_ROW["NetDebt_EBITDA"], bs_col,
-                         f"=({bs_let}{BS_ROW['Total Debt']}-{bs_let}{BS_ROW['Cash']})/{bs_let}{BS_ROW['EBITDA']}",
-                         num_format=NUM_MULT)
-
-    credit_note_row = BS_ROW["NetDebt_EBITDA"] + 1
-    style_cell(ws.cell(row=credit_note_row, column=1),
-               "† Adj. EBITDA = OI + SBC + D&A (non-GAAP). Historical D&A pulled from XBRL where available. "
-               "Forecast D&A = Revenue x da_pct. This is 'Adjusted EBITDA' per tech convention (adds back SBC). "
-               "Leverage ratios show '-' where Total Debt data is unavailable.",
-               font=FONT_NOTE)
 
 
 def build_cash_flow(
-    ws,
-    df_cf: pd.DataFrame,
-    cell_refs: dict[str, str],
-    is_fcst_col_start: int,
-    bs_fcst_col_start: int,
+    ws, df_cf: pd.DataFrame, cell_refs: dict[str, str], lay: Layout, flags: Flags
 ) -> None:
-    """Build the Cash Flow Statement with historical actuals and 4-year forecast.
+    """Build the Cash Flow sheet: actuals, then four forecast years.
 
-    Integrates Income Statement (Net Income, SBC, Revenue) and Balance Sheet
-    (Receivables, Payables) via cross-sheet references. Implements standard
-    indirect-method CFO calculation plus capex and FCF.
+    Forecast CFO = net income + SBC + D&A + change in receivables and payables.
+    FCF = CFO - capex. The roll-forward takes opening cash plus FCF plus net borrowing
+    to an ending balance, which must equal cash on the Balance Sheet.
 
-    Forecast Logic:
-      Net Income = IS Net Income (cross-reference)
-      SBC = IS Stock-Based Compensation (cross-reference)
-      D&A = IS Revenue * da_pct (non-cash add-back)
-      ΔAR = Receivables[current] - Receivables[prior] (from Balance Sheet)
-      ΔAP = Payables[current] - Payables[prior] (from Balance Sheet)
-      CFO = NI + SBC + D&A - ΔAR + ΔAP
-      Capex = IS Revenue * capex_pct
-      FCF = CFO - Capex
-
-    Working Capital Integration:
-      Changes in AR and AP are derived from BS forecast (Receivables % and
-      Payables % of revenue), creating the three-statement integration chain:
-      IS Revenue -> BS (Recv, Pay) -> CF (ΔAR, ΔAP) -> CFO
-
-    Cash Bridge:
-      Shows ΔCash = FCF + ΔDebt + Other/Equity.
-      In forecast, Other = 0 by construction (Cash = prev + FCF + revolver draw).
-      Historical "Other" captures equity issuances, buybacks, and non-modeled items.
-
-    Args:
-        ws: openpyxl Worksheet object for Cash Flow sheet.
-        df_cf (pd.DataFrame): Cash Flow CSV data, index=line items, columns=periods.
-        cell_refs (dict): Map of assumption keys to cell references.
-        is_fcst_col_start (int): First forecast column index on Income Statement.
-        bs_fcst_col_start (int): First forecast column index on Balance Sheet.
-
-    Returns:
-        None (modifies worksheet in-place).
+    Historical CFO is reported CFO. For a broker that includes customer cash and
+    securities lending, so it swings by billions and is not comparable to the forecast.
     """
-    num_hist      = len(df_cf.columns)
-    cf_fcst_start = HIST_COL_START + num_hist
-    total_cols    = LABEL_COL + num_hist + NUM_FCST_COLS
+    total_cols = LABEL_COL + len(df_cf.columns) + NUM_FCST_COLS
+    _start_statement(ws, f"{TICKER} Cash Flow Statement", list(df_cf.columns), width=44)
+    R = CF_ROW
 
-    ws.column_dimensions[cl(LABEL_COL)].width = COL_W_LABEL
-    for ci in range(HIST_COL_START, cf_fcst_start + NUM_FCST_COLS + 1):
-        ws.column_dimensions[cl(ci)].width = COL_W_DATA
+    _write_hist_rows(
+        ws,
+        df_cf,
+        [
+            (R["Net Income"], "  Net Income", False, "Net Income"),
+            (R["SBC"], "  Stock-Based Compensation", False, "Stock-Based Compensation"),
+            (R["DA"], "  Depreciation & Amortization", False, "Depreciation & Amortization"),
+            (R["WC"], "  Change in Receivables & Payables", False, ""),
+            (R["CFO"], "Cash from Operations", True, "Cash from Operations"),
+            (R["Capex"], "  Capital Expenditures", False, "Capital Expenditures"),
+            (R["FCF"], "Free Cash Flow", True, "Free Cash Flow"),
+        ],
+        lay.cash,
+        flags,
+    )
 
-    _apply_title_row(ws, f"{TICKER} — Cash Flow Statement", total_cols)
-    style_cell(ws.cell(row=2, column=1), "$ in millions", font=FONT_NOTE)
-    _apply_col_headers(ws, list(df_cf.columns), 3, HIST_COL_START, FCST_YEARS)
+    for period in FCST_YEARS:
+        L, prev = lay.cash[period], prev_period(period)
+        rev = lay.is_ref(period, "Total Revenue")
 
-    rows = [
-        ("  Net Income",                  False, "Net Income"),
-        ("  Stock-Based Compensation",    False, "Stock-Based Compensation"),
-        ("  Depreciation & Amortization", False, "Depreciation & Amortization"),  # forecast only
-        ("Cash from Operations",          True,  "Cash from Operations"),
-        ("  Capital Expenditures",        False, "Capital Expenditures"),
-        ("Free Cash Flow",                True,  "Free Cash Flow"),
-    ]
-    _write_hist_rows(ws, df_cf, rows)
+        def put(key: str, formula: str, **style) -> None:
+            _write_fcst_cell(ws, f"{L}{R[key]}", formula, **style)
 
-    # ---- Forecast formulas ----
-    capex_pct = cell_refs["capex_pct"]
-    da_pct    = cell_refs["da_pct"]
+        put("Net Income", f"={lay.is_ref(period, 'Net Income')}")
+        put("SBC", f"={lay.is_ref(period, 'SBC')}")
+        put("DA", f"={rev}*{cell_refs['da_pct']}")
+        put(
+            "WC",
+            f"=({lay.bs_ref(period, 'Payables')}-{lay.bs_ref(prev, 'Payables')})"
+            f"-({lay.bs_ref(period, 'Receivables')}-{lay.bs_ref(prev, 'Receivables')})",
+        )
+        put("CFO", f"=SUM({L}{R['Net Income']}:{L}{R['WC']})", bold=True)
+        put("Capex", f"={rev}*{cell_refs['capex_pct']}")
+        put("FCF", f"={L}{R['CFO']}-{L}{R['Capex']}", bold=True)
 
-    ni_is_r  = IS_ROW["Net Income"]
-    sbc_is_r = IS_ROW["SBC"]
-    rev_is_r = IS_ROW["Total Revenue"]
+    # ---- Cash roll-forward ----
+    _separator(ws, R["sep_bridge"], total_cols)
+    _section_header(ws, R["bridge_header"], "Cash Roll-Forward", total_cols)
+    _row_label(ws, R["Begin Cash"], "  Beginning Cash (Balance Sheet)")
+    _row_label(ws, R["Net Borrowing"], "  Net Borrowing (change in Corporate Debt)")
+    _row_label(ws, R["End Cash"], "  Ending Cash (beginning + FCF + borrowing)")
+    _row_label(ws, R["Bridge Check"], "Balance Sheet Cash - Ending Cash", True)
 
-    for fi in range(NUM_FCST_COLS):
-        cf_col   = cf_fcst_start + fi
-        cf_let   = cl(cf_col)
-        is_let   = cl(is_fcst_col_start + fi)
-
-        # BS columns: this year and previous year (for ΔWC)
-        bs_this  = cl(bs_fcst_col_start + fi)
-        bs_prev  = cl(bs_fcst_col_start + fi - 1)  # fi=0 → last hist BS col
-
-        is_ni_ref  = f"'Income Statement'!{is_let}{ni_is_r}"
-        is_sbc_ref = f"'Income Statement'!{is_let}{sbc_is_r}"
-        is_rev_ref = f"'Income Statement'!{is_let}{rev_is_r}"
-
-        recv_r = BS_ROW["Receivables"]
-        pay_r  = BS_ROW["Payables"]
-
-        bs_recv_this = f"'Balance Sheet'!{bs_this}{recv_r}"
-        bs_recv_prev = f"'Balance Sheet'!{bs_prev}{recv_r}"
-        bs_pay_this  = f"'Balance Sheet'!{bs_this}{pay_r}"
-        bs_pay_prev  = f"'Balance Sheet'!{bs_prev}{pay_r}"
-
-        # D&A = Revenue × da_pct (non-cash; add-back in CFO)
-        _write_fcst_cell(ws, CF_ROW["DA"], cf_col, f"={is_rev_ref}*{da_pct}")
-
-        # CFO = NI + SBC + D&A − ΔAR + ΔAP
-        # ΔAR increase = use of cash (subtract); ΔAP increase = source of cash (add)
-        cfo_formula = (
-            f"={is_ni_ref}+{is_sbc_ref}"
-            f"+{cf_let}{CF_ROW['DA']}"
-            f"-({bs_recv_this}-{bs_recv_prev})"
-            f"+({bs_pay_this}-{bs_pay_prev})"
+    for period in [*df_cf.columns, *FCST_YEARS]:
+        L, prev = lay.cash[period], prev_period(period)
+        if prev not in lay.bal or period not in lay.bal:
+            continue
+        write = _writer(period)
+        debt, prev_debt = lay.bs_ref(period, "Corporate Debt"), lay.bs_ref(prev, "Corporate Debt")
+        write(ws, f"{L}{R['Begin Cash']}", f"={lay.bs_ref(prev, 'Cash')}")
+        write(
+            ws,
+            f"{L}{R['Net Borrowing']}",
+            f'=IF(COUNT({debt},{prev_debt})=2,{debt}-{prev_debt},"")',
+        )
+        write(
+            ws,
+            f"{L}{R['End Cash']}",
+            f"=SUM({L}{R['Begin Cash']},{L}{R['FCF']},{L}{R['Net Borrowing']})",
+        )
+        write(
+            ws,
+            f"{L}{R['Bridge Check']}",
+            f"=ROUND({lay.bs_ref(period, 'Cash')}-{L}{R['End Cash']},6)",
+            bold=True,
+            num_format=NUM_CHECK if period in FCST_YEARS else NUM_CURRENCY,
         )
 
-        _write_fcst_cell(ws, CF_ROW["Net Income"], cf_col, f"={is_ni_ref}")
-        _write_fcst_cell(ws, CF_ROW["SBC"],        cf_col, f"={is_sbc_ref}")
-        _write_fcst_cell(ws, CF_ROW["CFO"],        cf_col, cfo_formula,
-                         bold=True, border=BORDER_BOTTOM_MED)
-        _write_fcst_cell(ws, CF_ROW["Capex"],      cf_col, f"={is_rev_ref}*{capex_pct}")
-        _write_fcst_cell(ws, CF_ROW["FCF"],        cf_col,
-                         f"={cf_let}{CF_ROW['CFO']}-{cf_let}{CF_ROW['Capex']}",
-                         bold=True, border=BORDER_BOTTOM_MED)
+    first, last = lay.cash[FCST_YEARS[0]], lay.cash[FCST_YEARS[-1]]
+    _pass_fail_format(
+        ws, f"{first}{R['Bridge Check']}:{last}{R['Bridge Check']}", f"{first}{R['Bridge Check']}"
+    )
 
-    # ---- Cash Bridge (all data columns: historical + forecast) ----
-    # Shows: ΔCash = FCF + ΔDebt + Other/Equity  →  Other should be ~0 in a closed model.
-    # Historical "Other" captures equity issuances, buy-backs, and items not modeled.
-    # In forecast, Other = 0 by construction (Cash = prev + FCF + revolver draw).
-
-    # bs_hist_offset: BS has one more historical quarter than CF (BS starts Q2 2023,
-    # CF starts Q3 2023).  For CF hist column hi (0-based):
-    #   BS current col index = HIST_COL_START + hi + bs_hist_offset
-    #   BS prior   col index = HIST_COL_START + hi + bs_hist_offset - 1
-    cf_fcst_start  = HIST_COL_START + num_hist
-    bs_hist_offset = bs_fcst_col_start - cf_fcst_start   # = 1
-
-    # Separator
-    ws.row_dimensions[CF_ROW["sep_bridge"]].height = 6
-    for ci in range(1, total_cols + 1):
-        ws.cell(row=CF_ROW["sep_bridge"], column=ci).fill = FILL_SUBHDR
-
-    # Header
-    c = ws.cell(row=CF_ROW["bridge_header"], column=LABEL_COL)
-    style_cell(c, "Cash Bridge  (ΔCash = FCF + ΔDebt + Other)",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(start_row=CF_ROW["bridge_header"], start_column=1,
-                   end_row=CF_ROW["bridge_header"], end_column=total_cols)
-
-    # Row labels
-    style_cell(ws.cell(row=CF_ROW["Delta Cash"], column=LABEL_COL),
-               "  Δ Cash  (Balance Sheet)",
-               font=FONT_FORMULA, alignment=Alignment(horizontal="left", indent=1))
-    style_cell(ws.cell(row=CF_ROW["Delta Debt"], column=LABEL_COL),
-               "  Δ Debt  (Balance Sheet)",
-               font=FONT_FORMULA, alignment=Alignment(horizontal="left", indent=1))
-    style_cell(ws.cell(row=CF_ROW["Bridge Check"], column=LABEL_COL),
-               "  Other / Equity  (ΔCash − FCF − ΔDebt)",
-               font=FONT_BOLD, alignment=Alignment(horizontal="left", indent=1))
-
-    # Formulas for every data column (hist + forecast)
-    total_data_cols = num_hist + NUM_FCST_COLS
-    cash_r = BS_ROW["Cash"]
-    debt_r = BS_ROW["Total Debt"]
-    fcf_r  = CF_ROW["FCF"]
-    dc_r   = CF_ROW["Delta Cash"]
-    dd_r   = CF_ROW["Delta Debt"]
-
-    for ci_idx in range(total_data_cols):
-        is_fcst  = ci_idx >= num_hist
-        col_idx  = HIST_COL_START + ci_idx
-        cf_let   = cl(col_idx)
-        fill     = FILL_FCST if is_fcst else FILL_NONE
-
-        if is_fcst:
-            fi       = ci_idx - num_hist
-            bs_curr  = cl(bs_fcst_col_start + fi)
-            bs_prev  = cl(bs_fcst_col_start + fi - 1)   # fi=0 → last hist BS col
-        else:
-            hi       = ci_idx
-            bs_curr  = cl(HIST_COL_START + hi + bs_hist_offset)
-            bs_prev  = cl(HIST_COL_START + hi + bs_hist_offset - 1)
-
-        # ΔCash: valid for all columns (Cash Q2 2023 is available)
-        c = ws.cell(row=dc_r, column=col_idx)
-        c.value         = (f"='Balance Sheet'!{bs_curr}{cash_r}"
-                           f"-'Balance Sheet'!{bs_prev}{cash_r}")
-        c.number_format = NUM_CURRENCY
-        c.font          = FONT_FORMULA
-        c.fill          = fill
-        c.alignment     = Alignment(horizontal="right")
-
-        # ΔDebt: skip Q3 2023 (first hist col) — Q2 2023 debt is not available in XBRL
-        if not is_fcst and hi == 0:
-            ws.cell(row=dd_r, column=col_idx).fill = fill
-            ws.cell(row=CF_ROW["Bridge Check"], column=col_idx).fill = fill
-            continue
-
-        c = ws.cell(row=dd_r, column=col_idx)
-        c.value         = (f"='Balance Sheet'!{bs_curr}{debt_r}"
-                           f"-'Balance Sheet'!{bs_prev}{debt_r}")
-        c.number_format = NUM_CURRENCY
-        c.font          = FONT_FORMULA
-        c.fill          = fill
-        c.alignment     = Alignment(horizontal="right")
-
-        # Bridge Check = ΔCash − FCF − ΔDebt  (should be ≈ 0 in forecast)
-        c = ws.cell(row=CF_ROW["Bridge Check"], column=col_idx)
-        c.value         = (f"={cf_let}{dc_r}"
-                           f"-{cf_let}{fcf_r}"
-                           f"-{cf_let}{dd_r}")
-        c.number_format = NUM_CURRENCY
-        c.font          = FONT_BOLD
-        c.fill          = fill
-        c.alignment     = Alignment(horizontal="right")
-        c.border        = BORDER_BOTTOM_DOUBLE
-
-    note_row = CF_ROW["Bridge Check"] + 1
-    style_cell(ws.cell(row=note_row, column=1),
-               "* Forecast CFO = NI + SBC + D&A − ΔAR + ΔAP (WC linked to Balance Sheet). "
-               "Historical CFO includes volatile securities-lending flows not in forecast. "
-               "Bridge Check = 0 in forecast (Cash and Debt are mechanically closed). "
-               "Historical 'Other / Equity' residual = equity issuances, buy-backs, "
-               "and balance-sheet items not captured in this extract. "
-               "ΔDebt blank for Q3 2023: Q2 2023 Total Debt not available in XBRL.",
-               font=FONT_NOTE)
-
-    # ---- Conditional formatting: Bridge Check forecast cells (green = 0, red ≠ 0) ----
-    chk_from = cl(cf_fcst_start)
-    chk_to   = cl(cf_fcst_start + NUM_FCST_COLS - 1)
-    chk_rng  = f"{chk_from}{CF_ROW['Bridge Check']}:{chk_to}{CF_ROW['Bridge Check']}"
-    ws.conditional_formatting.add(chk_rng,
-        CellIsRule(operator="equal",    formula=["0"], fill=FILL_GREEN_CF))
-    ws.conditional_formatting.add(chk_rng,
-        CellIsRule(operator="notEqual", formula=["0"], fill=FILL_RED_CF))
+    _total_lines(
+        ws,
+        {
+            R["CFO"]: BORDER_TOTAL,
+            R["FCF"]: BORDER_TOTAL,
+            R["Bridge Check"]: BORDER_GRAND_TOTAL,
+        },
+        total_cols,
+    )
+    _footnotes(
+        ws,
+        R["note"],
+        [
+            "ACTUALS AND FORECAST ARE NOT COMPARABLE. Reported CFO includes customer cash, segregated cash and "
+            "securities lending, which swing by billions in a quarter. Forecast CFO is corporate only.",
+            "The last row is zero in the forecast. In actuals it is everything the model does not track: "
+            "customer balances, buybacks, acquisitions and investments.",
+            "Historical capex is purchases of property, software and equipment. It excludes capitalized "
+            "internally developed software ($39M in FY2025).",
+        ],
+        NOTE_COLS,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Sheet 5 — Valuation Analysis
+# Sheet 5: Valuation
 # ---------------------------------------------------------------------------
 
-def build_valuation(
-    ws,
-    cell_refs: dict[str, str],
-    is_fcst_col_start: int,
-    bs_fcst_col_start: int,
-    cf_fcst_col_start: int,
-) -> None:
-    """Build the Valuation Analysis sheet with DCF and sensitivity analysis.
 
-    Calculates enterprise value using multiple methods:
-      1. DCF (Discounted Cash Flow) with Gordon Growth terminal value
-      2. Exit multiples (EV/EBITDA, EV/Revenue)
-      3. WACC x Terminal Growth Rate sensitivity table
+def build_valuation(ws, cell_refs: dict[str, str], lay: Layout) -> None:
+    """Build the Valuation sheet: DCF two ways, exit multiples, WACC x growth grid.
 
-    DCF Methodology:
-      * Discounts forecasted FCFs (from Cash Flow sheet) back to present value
-      * Terminal Value = Year 4 FCF * (1 + TGR) / (WACC - TGR)
-      * Enterprise Value = sum(PV of forecast FCFs) + PV of terminal value
-      * Implied Equity Value = EV - Net Debt
-      * Price per share = Implied Equity / Diluted Shares
+    DCF. FCF is discounted to the valuation date. Terminal value is Gordon growth on
+    the last forecast year, with D&A set equal to capex: a company cannot depreciate
+    more than it invests forever. It is shown twice:
+      SBC added back    the headline. Generous, because paying staff in stock is free here.
+      SBC as a cost     FCF less SBC in every year.
 
-    Exit Multiple Methods:
-      * EBITDA = Operating Income + D&A (alternative proxy for cash generation)
-      * Exit EV = Year 4 EBITDA * EV/EBITDA multiple
-      * Or Exit EV = Year 4 Revenue * EV/Revenue multiple
-      * Provides sanity check against trading multiples
+    Exit multiples. The multiple gives an enterprise value at the end of year 4. That
+    is discounted four full years, and the FCF earned in between is added, so both
+    methods value the same cash from the same date.
 
-    Sensitivity Table:
-      2D matrix with WACC (rows) x Terminal Growth Rate (columns).
-      Each cell shows implied enterprise value under that WACC/TGR combination.
-      Highlights range of reasonable valuations.
+    Each method is also turned into the other's terms: the multiples the DCF's terminal
+    value implies, and the perpetual growth each exit multiple implies.
 
-    Args:
-        ws: openpyxl Worksheet object for Valuation sheet.
-        cell_refs (dict): Map of assumption keys to cell references.
-        is_fcst_col_start (int): First forecast column index on Income Statement.
-        bs_fcst_col_start (int): First forecast column index on Balance Sheet.
-        cf_fcst_col_start (int): First forecast column index on Cash Flow.
+    Equity = enterprise value - corporate debt + cash at the valuation date.
 
-    Returns:
-        None (modifies worksheet in-place).
+    The terminal value is "n/a" when WACC is not above terminal growth, and so is every
+    cell that depends on it.
     """
-    ws.column_dimensions["A"].width = 38
-    ws.column_dimensions["B"].width = 18
-    for ci in range(3, 7):
-        ws.column_dimensions[cl(ci)].width = 16
+    R = VAL_ROW
+    last_col = 6
+    for letter, width in zip("ABCDEF", (46, 22, 22, 18, 18, 20)):
+        ws.column_dimensions[letter].width = width
 
-    last_col = 6  # F
+    wacc, tgr, shares = cell_refs["wacc"], cell_refs["terminal_growth"], cell_refs["shares_diluted"]
+    mid_year, market = cell_refs["mid_year"], cell_refs["market_price"]
+    last_year = FCST_YEARS[-1]
+    exit_date = f"12/31/{last_year[2:6]}"
+    cols = {period: cl(2 + i) for i, period in enumerate(FCST_YEARS)}  # B..E
+    end = cols[last_year]
+    net_debt = f"={lay.bs_ref(OPENING, 'Corporate Debt')}-{lay.bs_ref(OPENING, 'Cash')}"
 
-    # ---- Title ----
-    ws.row_dimensions[1].height = 22
-    c = ws.cell(row=1, column=1)
-    style_cell(c, f"{TICKER} — Valuation Analysis",
-               font=FONT_TITLE, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells(f"A1:{cl(last_col)}1")
+    def put(ref: str, formula: str, bold: bool = False, num_format: str = NUM_CURRENCY) -> None:
+        _write_fcst_cell(ws, ref, formula, bold=bold, num_format=num_format)
 
-    style_cell(ws.cell(row=2, column=1),
-               "All values in $ millions unless noted. Inputs from Assumptions sheet (blue cells). "
-               "FCF / EBITDA / Revenue cross-reference forecast sheets.",
-               font=FONT_NOTE)
-    ws.merge_cells(f"A2:{cl(last_col)}2")
+    def if_number(ref: str, formula: str) -> str:
+        """The formula, or "n/a" when the cell it depends on has no number."""
+        return f'=IF(ISNUMBER({ref}),{formula},"n/a")'
 
-    wacc_ref         = cell_refs["wacc"]
-    tgr_ref          = cell_refs["terminal_growth"]
-    exit_ebitda_ref  = cell_refs["exit_ebitda_mult"]
-    exit_rev_ref     = cell_refs["exit_rev_mult"]
-    shares_ref       = cell_refs["shares_diluted"]
-    mid_year_ref     = cell_refs["mid_year"]
+    def header(row: int, labels: list[str]) -> None:
+        for ci, label in enumerate(labels, start=1):
+            style_cell(
+                ws.cell(row=row, column=ci),
+                label,
+                font=FONT_HDR,
+                fill=FILL_HEADER,
+                alignment=Alignment(horizontal="left" if ci == 1 else "center"),
+            )
 
-    # Column letters for forecast years
-    fcst_lets = [cl(is_fcst_col_start + fi) for fi in range(NUM_FCST_COLS)]   # IS
-    cf_lets   = [cl(cf_fcst_col_start  + fi) for fi in range(NUM_FCST_COLS)]  # CF
-    _          = [cl(bs_fcst_col_start  + fi) for fi in range(NUM_FCST_COLS)]  # BS (reserved)
+    def note(key: str, text: str) -> None:
+        style_cell(
+            ws.cell(row=R[key], column=4),
+            text,
+            font=FONT_NOTE,
+            alignment=Alignment(horizontal="left", vertical="center", indent=1),
+        )
 
-    # Most recent actual BS column (last historical period before forecast)
-    bs_actual_let = cl(bs_fcst_col_start - 1)
-
-    # Shorthand row refs
-    fcf_cf_r  = CF_ROW["FCF"]
-    oi_is_r   = IS_ROW["Operating Income"]
-    sbc_is_r  = IS_ROW["SBC"]
-    da_cf_r   = CF_ROW["DA"]
-    rev_is_r  = IS_ROW["Total Revenue"]
-    cash_bs_r = BS_ROW["Cash"]
-    debt_bs_r = BS_ROW["Total Debt"]
-
-    # ==============================================================
-    # SECTION 1: DCF
-    # ==============================================================
-    sec1_row = 4
-
-    ws.row_dimensions[sec1_row].height = 18
-    c = ws.cell(row=sec1_row, column=1)
-    style_cell(c, "Section 1 — Discounted Cash Flow Analysis",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(f"A{sec1_row}:{cl(last_col)}{sec1_row}")
-
-    # Col headers row 5
-    hdr_r = sec1_row + 1
-    for ci, label in enumerate(["", "FY2026E", "FY2027E", "FY2028E", "FY2029E", "Terminal"], start=1):
-        style_cell(ws.cell(row=hdr_r, column=ci), label,
-                   font=FONT_HDR, fill=FILL_HEADER,
-                   alignment=Alignment(horizontal="center"))
-    ws.row_dimensions[hdr_r].height = 16
-
-    # Row 6: FCF
-    fcf_r_val = hdr_r + 1
-    style_cell(ws.cell(row=fcf_r_val, column=1), "Free Cash Flow ($M)", font=FONT_FORMULA,
-               alignment=Alignment(horizontal="left", indent=1))
-    for fi in range(NUM_FCST_COLS):
-        c = ws.cell(row=fcf_r_val, column=2 + fi)
-        c.value = f"='Cash Flow'!{cf_lets[fi]}{fcf_cf_r}"
-        c.number_format = NUM_CURRENCY; c.font = FONT_FORMULA
-        c.fill = FILL_FCST; c.alignment = Alignment(horizontal="right")
-    # Terminal FCF = FY2029E FCF (col E) * (1 + TGR)
-    # NOTE: reference col E (FY2029E), NOT col F (this cell) — avoids self-reference circular ref
-    c = ws.cell(row=fcf_r_val, column=6)
-    c.value = f"=E{fcf_r_val}*(1+{tgr_ref})"
-    c.number_format = NUM_CURRENCY; c.font = FONT_FORMULA
-    c.fill = FILL_FCST; c.alignment = Alignment(horizontal="right")
-
-    # Row 7: Discount period — mid-year convention toggle
-    dp_r = fcf_r_val + 1
-    style_cell(ws.cell(row=dp_r, column=1), "  Discount Period (n)", font=FONT_NOTE,
-               alignment=Alignment(horizontal="left", indent=1))
-    for fi in range(NUM_FCST_COLS):
-        c = ws.cell(row=dp_r, column=2 + fi)
-        c.value = f"=IF({mid_year_ref},{fi}+0.5,{fi}+1)"
-        c.number_format = "0.0"
-        c.font = FONT_NOTE; c.fill = FILL_FCST
-        c.alignment = Alignment(horizontal="right")
-
-    # Row 8: Discount factor — uses dynamic period from row above
-    df_r = dp_r + 1
-    style_cell(ws.cell(row=df_r, column=1), "  Discount Factor  1/(1+WACC)^n", font=FONT_NOTE,
-               alignment=Alignment(horizontal="left", indent=1))
-    for fi in range(NUM_FCST_COLS):
-        dp_cell = f"{cl(2 + fi)}{dp_r}"
-        c = ws.cell(row=df_r, column=2 + fi)
-        c.value = f"=1/(1+{wacc_ref})^{dp_cell}"
-        c.number_format = "0.000"; c.font = FONT_NOTE
-        c.fill = FILL_FCST; c.alignment = Alignment(horizontal="right")
-
-    # Row 9: PV of FCF
-    pv_r = df_r + 1
-    style_cell(ws.cell(row=pv_r, column=1), "  Present Value of FCF ($M)", font=FONT_FORMULA,
-               alignment=Alignment(horizontal="left", indent=1))
-    pv_cols = []
-    for fi in range(NUM_FCST_COLS):
-        c_let = cl(2 + fi)
-        c = ws.cell(row=pv_r, column=2 + fi)
-        c.value = f"={c_let}{fcf_r_val}*{c_let}{df_r}"
-        c.number_format = NUM_CURRENCY; c.font = FONT_FORMULA
-        c.fill = FILL_FCST; c.alignment = Alignment(horizontal="right")
-        pv_cols.append(c_let)
-
-    # Separator
-    sep_r = pv_r + 1
-    ws.row_dimensions[sep_r].height = 6
-    for ci in range(1, last_col + 1):
-        ws.cell(row=sep_r, column=ci).fill = FILL_SUBHDR
-
-    sum_r  = sep_r + 1
-    tv_r   = sum_r + 1
-    pvtv_r = tv_r + 1
-    ev_r   = pvtv_r + 1
-    nd_r   = ev_r + 1
-    eqv_r  = nd_r + 1
-    sp_r   = eqv_r + 1
-
-    labels_vals = [
-        (sum_r,  "Sum of PV(FCFs)  ($M)",        f"=SUM({pv_cols[0]}{pv_r}:{pv_cols[-1]}{pv_r})", NUM_CURRENCY, False),
-        (tv_r,   "Terminal Value  (Gordon Growth) ($M)",
-                 f"=F{fcf_r_val}/({wacc_ref}-{tgr_ref})", NUM_CURRENCY, False),
-        (pvtv_r, "PV of Terminal Value  ($M)  [discounted to today]",
-                 f"={cl(6)}{tv_r}/(1+{wacc_ref})^E{dp_r}", NUM_CURRENCY, False),
-        (ev_r,   "Enterprise Value — DCF  ($M)",
-                 f"={cl(2)}{sum_r}+{cl(2)}{pvtv_r}", NUM_CURRENCY, True),
-        (nd_r,   "  (–) Net Debt (most recent actual)  ($M)",
-                 f"=('Balance Sheet'!{bs_actual_let}{debt_bs_r}-'Balance Sheet'!{bs_actual_let}{cash_bs_r})",
-                 NUM_CURRENCY, False),
-        (eqv_r,  "Equity Value — DCF  ($M)",
-                 f"={cl(2)}{ev_r}-{cl(2)}{nd_r}", NUM_CURRENCY, True),
-        (sp_r,   "Implied Share Price — DCF  ($/share)",
-                 f"={cl(2)}{eqv_r}/{shares_ref}", NUM_EPS, True),
-    ]
-
-    for row_n, label, formula, fmt, bold in labels_vals:
-        style_cell(ws.cell(row=row_n, column=1), label,
-                   font=FONT_BOLD if bold else FONT_FORMULA,
-                   alignment=Alignment(horizontal="left", indent=1 if not bold else 0))
-        c = ws.cell(row=row_n, column=2)
-        c.value = formula; c.number_format = fmt
-        c.font = FONT_BOLD if bold else FONT_FORMULA
-        c.fill = FILL_FCST; c.alignment = Alignment(horizontal="right")
-        if bold:
-            c.border = BORDER_BOTTOM_MED
-
-    # Terminal value methodology note (column C, beside the TV and PV TV rows)
-    ws.column_dimensions["C"].width = max(
-        float(ws.column_dimensions["C"].width or 0), 52
+    _apply_title_row(ws, f"{TICKER} Valuation", last_col)
+    style_cell(
+        ws["A2"],
+        "$ in millions except per share. Inputs are on the Assumptions sheet. "
+        "Illustrative only, not investment advice.",
+        font=FONT_NOTE,
     )
-    tv_note = ws.cell(row=tv_r, column=3)
-    tv_note.value = (
-        "Gordon Growth:  TV = FCF(FY2029E) × (1 + TGR) / (WACC − TGR)"
+    _row_label(ws, R["date"], "Valuation Date", True)
+    _write_hist_cell(ws, f"B{R['date']}", VALUATION_DATE, bold=True, num_format="mm/dd/yyyy")
+
+    # ---- Section 1: DCF ----
+    _section_header(ws, R["sec_dcf"], "1. Discounted Cash Flow", last_col)
+    header(R["hdr_dcf"], ["", *FCST_YEARS, ""])
+    for key, label in (
+        ("FCF", "Free Cash Flow (SBC added back)"),
+        ("FCF ex SBC", "Free Cash Flow (SBC as a cost)"),
+        ("Period", "  Discount Period (years)"),
+        ("Factor", "  Discount Factor"),
+        ("PV FCF", "  PV of FCF (SBC added back)"),
+        ("PV FCF ex SBC", "  PV of FCF (SBC as a cost)"),
+    ):
+        _row_label(ws, R[key], label)
+
+    for i, (period, L) in enumerate(cols.items()):
+        put(f"{L}{R['FCF']}", f"={lay.cf_ref(period, 'FCF')}")
+        put(f"{L}{R['FCF ex SBC']}", f"={L}{R['FCF']}-{lay.is_ref(period, 'SBC')}")
+        put(f"{L}{R['Period']}", f"={i + 1}-0.5*{mid_year}", num_format="0.0")
+        put(f"{L}{R['Factor']}", f"=1/(1+{wacc})^{L}{R['Period']}", num_format="0.000")
+        put(f"{L}{R['PV FCF']}", f"={L}{R['FCF']}*{L}{R['Factor']}")
+        put(f"{L}{R['PV FCF ex SBC']}", f"={L}{R['FCF ex SBC']}*{L}{R['Factor']}")
+    _separator(ws, R["sep"], last_col)
+
+    header(R["hdr_ev"], ["", "SBC added back (headline)", "SBC as a cost", "Notes", "", ""])
+    for key, label, bold in (
+        ("Sum PV", "Sum of PV of FCF", False),
+        ("Norm FCF", f"{last_year} FCF with D&A = Capex", False),
+        ("TV", "Terminal Value", False),
+        ("PV TV", "PV of Terminal Value", False),
+        ("EV", "Enterprise Value", True),
+        ("TV Share", "  Terminal Value % of Enterprise Value", False),
+        ("Net Debt", "  Net Debt (corporate debt - cash)", False),
+        ("Equity", "Equity Value", True),
+        ("Price", "DCF Value per Share ($)", True),
+        ("TV EBITDA", f"  Implied EV / EBITDA at {exit_date}", False),
+        ("TV Revenue", f"  Implied EV / Revenue at {exit_date}", False),
+    ):
+        _row_label(ws, R[key], label, bold)
+
+    for L, fcf, pv in (("B", "FCF", "PV FCF"), ("C", "FCF ex SBC", "PV FCF ex SBC")):
+        tv, ev = f"{L}{R['TV']}", f"{L}{R['EV']}"
+        # The terminal value at the exit date, so it compares with an exit multiple.
+        tv_at_exit = f"{L}{R['PV TV']}/B{R['Exit Factor']}"
+        put(f"{L}{R['Sum PV']}", f"=SUM(B{R[pv]}:{end}{R[pv]})")
+        put(
+            f"{L}{R['Norm FCF']}",
+            f"={end}{R[fcf]}-{lay.cf_ref(last_year, 'DA')}+{lay.cf_ref(last_year, 'Capex')}",
+        )
+        put(
+            tv,
+            f'=IF(ROUND({wacc}-{tgr},6)>0,{L}{R["Norm FCF"]}*(1+{tgr})/({wacc}-{tgr}),"n/a")',
+        )
+        put(f"{L}{R['PV TV']}", if_number(tv, f"{tv}*{end}{R['Factor']}"))
+        put(ev, if_number(tv, f"{L}{R['Sum PV']}+{L}{R['PV TV']}"), bold=True)
+        put(f"{L}{R['TV Share']}", if_number(tv, f"{L}{R['PV TV']}/{ev}"), num_format=NUM_PCT)
+        put(f"{L}{R['Net Debt']}", net_debt)
+        put(f"{L}{R['Equity']}", if_number(tv, f"{ev}-{L}{R['Net Debt']}"), bold=True)
+        put(
+            f"{L}{R['Price']}",
+            if_number(tv, f"{L}{R['Equity']}/{shares}"),
+            bold=True,
+            num_format=NUM_EPS,
+        )
+        for key, col in (("TV EBITDA", "B"), ("TV Revenue", "C")):
+            put(
+                f"{L}{R[key]}",
+                if_number(tv, f"{tv_at_exit}/{col}{R['Exit Metric']}"),
+                num_format=NUM_MULT,
+            )
+
+    note("Sum PV", "Discounted to the valuation date above.")
+    note("Norm FCF", "Nothing depreciates more than it invests forever.")
+    note("TV", "FCF above x (1 + growth) / (WACC - growth).")
+    note("PV TV", "Discounted like the last year of FCF, mid-year included.")
+    note("TV Share", "How much of the value sits beyond the forecast.")
+    note("Net Debt", "Excludes securities loaned (customer collateral).")
+    note("Price", "The headline is the generous one: it treats SBC as free.")
+    note("TV EBITDA", "Compare with the exit multiples below.")
+
+    # ---- Section 2: Exit multiples ----
+    _section_header(
+        ws,
+        R["sec_exit"],
+        f"2. Exit Multiples on {last_year}, Discounted to the Valuation Date",
+        last_col,
     )
-    tv_note.font = FONT_NOTE
-    tv_note.alignment = Alignment(horizontal="left", vertical="center")
+    header(R["hdr_exit"], ["", "EV / EBITDA", "EV / Revenue", "Notes", "", ""])
+    for key, label, bold in (
+        ("Exit Metric", f"{last_year} Metric (Adj. EBITDA, Revenue)", False),
+        ("Exit Multiple", "Exit Multiple", False),
+        ("Exit EV", f"Enterprise Value at {exit_date}", False),
+        ("Exit Factor", "  Discount Factor (4 years)", False),
+        ("PV Exit EV", "PV of Exit Enterprise Value", False),
+        ("Exit PV FCF", "  + PV of Interim FCF (SBC added back)", False),
+        ("Exit EV Today", "Enterprise Value Today", True),
+        ("Exit Net Debt", "  Net Debt (corporate debt - cash)", False),
+        ("Exit Equity", "Equity Value (exit multiple)", True),
+        ("Exit Price", "Exit Multiple Value per Share ($)", True),
+        ("Exit Growth", f"  Implied Perpetual Growth after {last_year[2:6]}", False),
+    ):
+        _row_label(ws, R[key], label, bold)
 
-    pvtv_note = ws.cell(row=pvtv_r, column=3)
-    pvtv_note.value = (
-        "Discounted to PV at time 0:  PV(TV) = TV ÷ (1 + WACC)^n  "
-        "[mid-year or end-of-year per Assumptions toggle]"
+    for L, metric, multiple in (
+        ("B", lay.bs_ref(last_year, "EBITDA"), cell_refs["exit_ebitda_mult"]),
+        ("C", lay.is_ref(last_year, "Total Revenue"), cell_refs["exit_rev_mult"]),
+    ):
+        put(f"{L}{R['Exit Metric']}", f"={metric}")
+        put(f"{L}{R['Exit Multiple']}", f"={multiple}", num_format=NUM_MULT)
+        put(f"{L}{R['Exit EV']}", f"={L}{R['Exit Metric']}*{L}{R['Exit Multiple']}")
+        put(f"{L}{R['Exit Factor']}", f"=1/(1+{wacc})^{NUM_FCST_COLS}", num_format="0.000")
+        put(f"{L}{R['PV Exit EV']}", f"={L}{R['Exit EV']}*{L}{R['Exit Factor']}")
+        put(f"{L}{R['Exit PV FCF']}", f"=B{R['Sum PV']}")
+        put(f"{L}{R['Exit EV Today']}", f"={L}{R['PV Exit EV']}+{L}{R['Exit PV FCF']}", bold=True)
+        put(f"{L}{R['Exit Net Debt']}", net_debt)
+        put(
+            f"{L}{R['Exit Equity']}", f"={L}{R['Exit EV Today']}-{L}{R['Exit Net Debt']}", bold=True
+        )
+        put(
+            f"{L}{R['Exit Price']}",
+            f"={L}{R['Exit Equity']}/{shares}",
+            bold=True,
+            num_format=NUM_EPS,
+        )
+        # Solve PV of exit value = PV of Gordon terminal value for growth.
+        flow = f"$B{R['Norm FCF']}*${end}{R['Factor']}"
+        pv_exit = f"{L}{R['PV Exit EV']}"
+        put(
+            f"{L}{R['Exit Growth']}",
+            f"=({pv_exit}*{wacc}-{flow})/({pv_exit}+{flow})",
+            num_format=NUM_PCT,
+        )
+
+    note("Exit Metric", "Adj. EBITDA adds SBC back, like the headline DCF.")
+    note("Exit Factor", "The exit is at year end, so no mid-year shift.")
+    note("Exit PV FCF", "Cash earned before the exit belongs to the owner too.")
+    note("Exit Growth", "Growth the DCF would need to match this exit.")
+
+    # ---- Section 3: Summary ----
+    _section_header(ws, R["sec_summary"], "3. Value per Share Summary", last_col)
+    close = f"Price on {VALUATION_DATE:%m/%d/%Y}"
+    header(R["hdr_summary"], ["Method", "$ per share", close, "Upside / (downside)", "", ""])
+    for key, label, source in (
+        ("Sum DCF", "DCF, SBC added back (headline)", f"=B{R['Price']}"),
+        ("Sum DCF ex SBC", "DCF, SBC as a cost", f"=C{R['Price']}"),
+        ("Sum EBITDA", "Exit EV / EBITDA", f"=B{R['Exit Price']}"),
+        ("Sum Revenue", "Exit EV / Revenue", f"=C{R['Exit Price']}"),
+    ):
+        r = R[key]
+        _row_label(ws, r, label)
+        put(f"B{r}", source, bold=True, num_format=NUM_EPS)
+        put(f"C{r}", f'=IF({market}>0,{market},"n/a")', num_format=NUM_EPS)
+        put(
+            f"D{r}",
+            f'=IF(AND(ISNUMBER(B{r}),ISNUMBER(C{r})),B{r}/C{r}-1,"n/a")',
+            num_format=NUM_PCT_SIGNED,
+        )
+    _footnotes(
+        ws,
+        R["note"],
+        [
+            "Downside means the market paid for more growth, or accepted a lower return, than this case "
+            "assumes. It does not show that the stock was mispriced.",
+            "Corporate cash is partly counted twice. Its interest ($167M in FY2025) is in net interest revenue, so it "
+            "lifts FCF, and the same cash is added through net debt. That is worth about $1.30 to $2.20 a "
+            "share in the base case. The $32M of interest on credit facilities works the other way, by about "
+            "$0.20 to $0.40, because that debt is also subtracted.",
+            "The share count is held at the Q4 2025 diluted average. New shares from SBC are not modeled.",
+        ],
+        last_col,
     )
-    pvtv_note.font = FONT_NOTE
-    pvtv_note.alignment = Alignment(horizontal="left", vertical="center")
 
-    # ==============================================================
-    # SECTION 2: Exit Multiple Analysis (FY2029E terminal year)
-    # ==============================================================
-    sec2_row = sp_r + 3
-    ws.row_dimensions[sec2_row].height = 18
-    c = ws.cell(row=sec2_row, column=1)
-    style_cell(c, "Section 2 — Exit Multiple Analysis  (FY2029E terminal year)",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(f"A{sec2_row}:{cl(last_col)}{sec2_row}")
-
-    em_hdr = sec2_row + 1
-    for ci, label in enumerate(["Metric", "Value ($M or x)", "", "EV / EBITDA basis", "EV / Revenue basis", ""], start=1):
-        style_cell(ws.cell(row=em_hdr, column=ci), label,
-                   font=FONT_HDR, fill=FILL_HEADER,
-                   alignment=Alignment(horizontal="center"))
-
-    is_y4_let = fcst_lets[3]
-    cf_y4_let = cf_lets[3]
-
-    ebitda_y4_r = em_hdr + 1
-    rev_y4_r    = ebitda_y4_r + 1
-    mult_r      = rev_y4_r + 1
-    ev_em_r     = mult_r + 1
-    nd_em_r     = ev_em_r + 1
-    eqv_em_r    = nd_em_r + 1
-    sp_em_r     = eqv_em_r + 1
-
-    # EBITDA (OI + SBC + D&A)
-    style_cell(ws.cell(row=ebitda_y4_r, column=1), "FY2029E EBITDA (proxy)", font=FONT_FORMULA,
-               alignment=Alignment(horizontal="left", indent=1))
-    ebitda_val = (f"='Income Statement'!{is_y4_let}{oi_is_r}"
-                  f"+'Income Statement'!{is_y4_let}{sbc_is_r}"
-                  f"+'Cash Flow'!{cf_y4_let}{da_cf_r}")
-    for ci in [2, 4]:
-        c = ws.cell(row=ebitda_y4_r, column=ci)
-        c.value = ebitda_val; c.number_format = NUM_CURRENCY
-        c.font = FONT_FORMULA; c.fill = FILL_FCST
-        c.alignment = Alignment(horizontal="right")
-
-    # Revenue
-    style_cell(ws.cell(row=rev_y4_r, column=1), "FY2029E Revenue", font=FONT_FORMULA,
-               alignment=Alignment(horizontal="left", indent=1))
-    rev_val = f"='Income Statement'!{is_y4_let}{rev_is_r}"
-    for ci in [2, 5]:
-        c = ws.cell(row=rev_y4_r, column=ci)
-        c.value = rev_val; c.number_format = NUM_CURRENCY
-        c.font = FONT_FORMULA; c.fill = FILL_FCST
-        c.alignment = Alignment(horizontal="right")
-
-    # Multiples
-    style_cell(ws.cell(row=mult_r, column=1), "Exit Multiple (input)", font=FONT_FORMULA,
-               alignment=Alignment(horizontal="left", indent=1))
-    for ci, ref in [(4, exit_ebitda_ref), (5, exit_rev_ref)]:
-        c = ws.cell(row=mult_r, column=ci)
-        c.value = f"={ref}"; c.number_format = NUM_MULT
-        c.font = FONT_INPUT; c.fill = FILL_YELLOW
-        c.alignment = Alignment(horizontal="right")
-
-    # EV
-    style_cell(ws.cell(row=ev_em_r, column=1), "Implied Enterprise Value ($M)", font=FONT_BOLD,
-               alignment=Alignment(horizontal="left"))
-    c4 = ws.cell(row=ev_em_r, column=4)
-    c4.value = f"={cl(4)}{ebitda_y4_r}*{cl(4)}{mult_r}"
-    c4.number_format = NUM_CURRENCY; c4.font = FONT_BOLD
-    c4.fill = FILL_FCST; c4.alignment = Alignment(horizontal="right")
-    c4.border = BORDER_BOTTOM_MED
-    c5 = ws.cell(row=ev_em_r, column=5)
-    c5.value = f"={cl(5)}{rev_y4_r}*{cl(5)}{mult_r}"
-    c5.number_format = NUM_CURRENCY; c5.font = FONT_BOLD
-    c5.fill = FILL_FCST; c5.alignment = Alignment(horizontal="right")
-    c5.border = BORDER_BOTTOM_MED
-
-    # Net Debt — use most recent actual period (standard DCF practice: EV is
-    # point-in-time, FCFs already capture cash generation from now to terminal year)
-    nd_formula = (
-        f"=('Balance Sheet'!{bs_actual_let}{debt_bs_r}"
-        f"-'Balance Sheet'!{bs_actual_let}{cash_bs_r})"
+    # ---- Section 4: WACC x terminal growth ----
+    _section_header(
+        ws,
+        R["sec_grid"],
+        "4. DCF Value per Share: WACC x Terminal Growth (SBC added back)",
+        last_col,
     )
-    style_cell(ws.cell(row=nd_em_r, column=1), "  (–) Net Debt (most recent actual)  ($M)", font=FONT_FORMULA,
-               alignment=Alignment(horizontal="left", indent=1))
-    for ci in [4, 5]:
-        c = ws.cell(row=nd_em_r, column=ci)
-        c.value = nd_formula; c.number_format = NUM_CURRENCY
-        c.font = FONT_FORMULA; c.fill = FILL_FCST
-        c.alignment = Alignment(horizontal="right")
+    _footnotes(
+        ws,
+        R["grid_note"],
+        [
+            "The center cell is the model's own case and equals the headline DCF. Axis steps are the yellow cells."
+        ],
+        last_col,
+    )
+    step_row, axis_row = R["grid_hdr"] - 1, R["grid_hdr"]
+    _row_label(ws, step_row, "  Axis steps: WACC, terminal growth")
+    for L, step in (("B", 0.01), ("C", 0.005)):
+        _step_cell(ws, f"{L}{step_row}", step)
+    _write_axes(
+        ws,
+        axis_row,
+        "WACC (down) / growth (across)",
+        wacc,
+        f"$B${step_row}",
+        tgr,
+        f"$C${step_row}",
+    )
 
-    # Equity Value
-    style_cell(ws.cell(row=eqv_em_r, column=1), "Implied Equity Value ($M)", font=FONT_BOLD,
-               alignment=Alignment(horizontal="left"))
-    for ci in [4, 5]:
-        c = ws.cell(row=eqv_em_r, column=ci)
-        c.value = f"={cl(ci)}{ev_em_r}-{cl(ci)}{nd_em_r}"
-        c.number_format = NUM_CURRENCY; c.font = FONT_BOLD
-        c.fill = FILL_FCST; c.alignment = Alignment(horizontal="right")
-        c.border = BORDER_BOTTOM_MED
-
-    # Share Price
-    style_cell(ws.cell(row=sp_em_r, column=1), "Implied Share Price ($/share)", font=FONT_BOLD,
-               alignment=Alignment(horizontal="left"))
-    for ci in [4, 5]:
-        c = ws.cell(row=sp_em_r, column=ci)
-        c.value = f"={cl(ci)}{eqv_em_r}/{shares_ref}"
-        c.number_format = NUM_EPS; c.font = FONT_BOLD
-        c.fill = FILL_FCST; c.alignment = Alignment(horizontal="right")
-        c.border = BORDER_BOTTOM_DOUBLE
-
-    # ==============================================================
-    # SECTION 3: Implied Price Summary
-    # ==============================================================
-    sec3_row = sp_em_r + 3
-    ws.row_dimensions[sec3_row].height = 18
-    c = ws.cell(row=sec3_row, column=1)
-    style_cell(c, "Section 3 — Implied Share Price Summary",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(f"A{sec3_row}:{cl(last_col)}{sec3_row}")
-
-    sum_hdr = sec3_row + 1
-    for ci, label in enumerate(["Method", "Implied Price ($/share)", "", "", "", ""], start=1):
-        style_cell(ws.cell(row=sum_hdr, column=ci), label,
-                   font=FONT_HDR, fill=FILL_HEADER,
-                   alignment=Alignment(horizontal="center" if ci > 1 else "left"))
-
-    for offset, (label, formula) in enumerate([
-        ("DCF (Gordon Growth terminal)",    f"=B{sp_r}"),
-        ("Exit EV/EBITDA x FY2029E",        f"=D{sp_em_r}"),
-        ("Exit EV/Revenue x FY2029E",       f"=E{sp_em_r}"),
-    ]):
-        rr = sum_hdr + 1 + offset
-        style_cell(ws.cell(row=rr, column=1), label, font=FONT_FORMULA,
-                   alignment=Alignment(horizontal="left", indent=1))
-        c = ws.cell(row=rr, column=2)
-        c.value = formula; c.number_format = NUM_EPS
-        c.font = FONT_BOLD; c.fill = FILL_FCST
-        c.alignment = Alignment(horizontal="right")
-        c.border = BORDER_BOTTOM_MED
-
-    style_cell(ws.cell(row=sum_hdr + 4, column=1),
-               "* Net Debt uses most recent actual Balance Sheet period (standard DCF practice). "
-               "EV is point-in-time; FCFs already capture cash generation from today to terminal year. "
-               "Adj. EBITDA = OI + SBC + D&A (non-GAAP proxy; D&A = Revenue x da_pct for forecast). "
-               "Mid-year convention toggle on Assumptions sheet. "
-               "Share prices are purely illustrative; not investment advice.",
-               font=FONT_NOTE)
-
-    # ==============================================================
-    # SECTION 4: WACC × Terminal Growth Rate Sensitivity
-    # ==============================================================
-    sec4_row = sum_hdr + 7   # 2 blank rows after the footnote at sum_hdr+4
-    ws.row_dimensions[sec4_row].height = 18
-    c = ws.cell(row=sec4_row, column=1)
-    style_cell(c, "Section 4 — DCF Sensitivity: WACC × Terminal Growth Rate",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR)
-    ws.merge_cells(f"A{sec4_row}:{cl(last_col)}{sec4_row}")
-
-    note4_r = sec4_row + 1
-    style_cell(ws.cell(row=note4_r, column=1),
-               "Implied DCF share price ($/share) at varying WACC and terminal growth rates. "
-               "FCF from Cash Flow forecast; net debt from most recent actual Balance Sheet. "
-               "Mid-year convention per Assumptions toggle. Base case (WACC 12%, TGR 3%) highlighted.",
-               font=FONT_NOTE)
-    ws.merge_cells(f"A{note4_r}:{cl(last_col)}{note4_r}")
-
-    col_hdr_r = sec4_row + 3   # leave one blank row between note and headers
-    tgr_vals  = [0.01, 0.02, 0.03, 0.04, 0.05]
-    wacc_vals = [0.08, 0.10, 0.12, 0.14, 0.16]
-
-    # Column headers (TGR values)
-    style_cell(ws.cell(row=col_hdr_r, column=1), "WACC  ↓  /  TGR  →",
-               font=FONT_HDR, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="center"))
-    for ci, tgr in enumerate(tgr_vals, start=2):
-        c = ws.cell(row=col_hdr_r, column=ci)
-        c.value = tgr
-        c.number_format = NUM_PCT
-        c.font = FONT_HDR
-        c.fill = FILL_HEADER
-        c.alignment = Alignment(horizontal="center")
-    ws.row_dimensions[col_hdr_r].height = 16
-
-    # Row headers (WACC values) + data cells
-    for ri, wacc_val in enumerate(wacc_vals):
-        dr = col_hdr_r + 1 + ri
-
-        # Row header: WACC value
-        rh = ws.cell(row=dr, column=1)
-        rh.value = wacc_val
-        rh.number_format = NUM_PCT
-        rh.font = FONT_HDR
-        rh.fill = FILL_HEADER
-        rh.alignment = Alignment(horizontal="center")
-
+    flows, periods = (f"$B${R[key]}:${end}${R[key]}" for key in ("FCF", "Period"))
+    for r in range(axis_row + 1, axis_row + 6):
         for ci in range(2, 7):
-            w_ref = f"$A{dr}"              # fixed col A (WACC), variable row
-            g_ref = f"{cl(ci)}${col_hdr_r}"  # variable col, fixed header row (TGR)
-
-            fcf_refs = [
-                f"'Cash Flow'!{cl(cf_fcst_col_start + fi)}{fcf_cf_r}"
-                for fi in range(NUM_FCST_COLS)
-            ]
-            # Mid-year convention: discount periods from Valuation row dp_r
-            pv_fcfs = "+".join(
-                f"{fcf_refs[i]}/(1+{w_ref})^Valuation!{cl(2+i)}{dp_r}" for i in range(NUM_FCST_COLS)
+            L, w, g = cl(ci), f"$A{r}", f"{cl(ci)}${axis_row}"
+            pv_flows = f"SUMPRODUCT({flows}/(1+{w})^{periods})"
+            pv_terminal = f"$B${R['Norm FCF']}*(1+{g})/({w}-{g})/(1+{w})^${end}${R['Period']}"
+            put(
+                f"{L}{r}",
+                f"=IF(ROUND({w}-{g},6)>0,({pv_flows}+{pv_terminal}-$B${R['Net Debt']})/{shares},"
+                f'"n/a")',
+                num_format=NUM_EPS,
             )
-            pv_tv = (
-                f"({fcf_refs[-1]}*(1+{g_ref})"
-                f"/(({w_ref}-{g_ref})*(1+{w_ref})^Valuation!E{dp_r}))"
-            )
-            nd_formula = (
-                f"('Balance Sheet'!{bs_actual_let}{debt_bs_r}"
-                f"-'Balance Sheet'!{bs_actual_let}{cash_bs_r})"
-            )
-            formula = f"=({pv_fcfs}+{pv_tv}-{nd_formula})/{shares_ref}"
+    _total_lines(
+        ws,
+        {R[key]: BORDER_TOTAL for key in ("EV", "Equity", "Price")}
+        | {R[key]: BORDER_TOTAL for key in ("Exit EV Today", "Exit Equity", "Exit Price")},
+        3,
+    )
+    _finish_table(ws, axis_row)
 
-            is_base = (ri == 2 and ci == 4)   # WACC=12% (index 2), TGR=3% (col D)
-            cell = ws.cell(row=dr, column=ci)
-            cell.value = formula
-            cell.number_format = NUM_EPS
-            cell.font = Font(name="Calibri", size=10, bold=is_base, color=C_BLACK)
-            cell.fill = FILL_FCST
-            cell.alignment = Alignment(horizontal="right")
-            if is_base:
-                cell.border = Border(
-                    top=_MEDIUM, bottom=_MEDIUM, left=_MEDIUM, right=_MEDIUM
-                )
 
-    # Conditional color scale on the 5×5 data range
-    data_range = f"B{col_hdr_r + 1}:F{col_hdr_r + 5}"
+# ---------------------------------------------------------------------------
+# Sheet 6: Sensitivity Analysis
+# ---------------------------------------------------------------------------
+
+
+def _step_cell(ws, ref: str, step: float) -> None:
+    """An editable axis step."""
+    _limit_input(ws, ref, *STEP_BOUNDS)
+    style_cell(
+        ws[ref],
+        step,
+        font=FONT_INPUT,
+        fill=FILL_YELLOW,
+        num_format=NUM_PCT,
+        alignment=Alignment(horizontal="center"),
+    )
+
+
+def _write_axes(
+    ws, axis_row: int, corner: str, row_base: str, row_step: str, col_base: str, col_step: str
+) -> None:
+    """Write both axes of a 5x5 table as base +/- steps, so the center is always the model's case."""
+    style_cell(
+        ws.cell(row=axis_row, column=1),
+        corner,
+        font=FONT_HDR,
+        fill=FILL_HEADER,
+        alignment=Alignment(horizontal="center"),
+    )
+    for i, offset in enumerate((-2, -1, 0, 1, 2)):
+        for cell, base, step in (
+            (ws.cell(row=axis_row + 1 + i, column=1), row_base, row_step),
+            (ws.cell(row=axis_row, column=2 + i), col_base, col_step),
+        ):
+            style_cell(
+                cell,
+                f"={base}{offset:+d}*{step}" if offset else f"={base}",
+                font=FONT_HDR,
+                fill=FILL_HEADER,
+                num_format=NUM_PCT,
+                alignment=Alignment(horizontal="center"),
+            )
+
+
+def _finish_table(ws, axis_row: int) -> None:
+    """Color scale over the 5x5 body, and a box around the center cell."""
     ws.conditional_formatting.add(
-        data_range,
+        f"B{axis_row + 1}:F{axis_row + 5}",
         ColorScaleRule(
-            start_type="min",        start_color="F8696B",
-            mid_type="percentile",   mid_value=50, mid_color="FFEB9C",
-            end_type="max",          end_color="63BE7B",
+            start_type="min",
+            start_color="FFC7CE",
+            mid_type="percentile",
+            mid_value=50,
+            mid_color="FFEB9C",
+            end_type="max",
+            end_color="C6EFCE",
         ),
     )
-
-    # Footnote
-    note5_r = col_hdr_r + 7
-    style_cell(ws.cell(row=note5_r, column=1),
-               "† Gordon Growth terminal value requires WACC > TGR; cells where WACC ≤ TGR "
-               "will show #DIV/0! or negative — those scenarios are economically invalid.",
-               font=FONT_NOTE)
-    ws.merge_cells(f"A{note5_r}:{cl(last_col)}{note5_r}")
+    center = ws.cell(row=axis_row + 3, column=4)
+    center.font = FONT_BOLD
+    center.border = Border(top=_THICK, bottom=_THICK, left=_THICK, right=_THICK)
 
 
-# ---------------------------------------------------------------------------
-# Sheet 6 — Sensitivity Analysis
-# ---------------------------------------------------------------------------
+def build_sensitivity(ws, cell_refs: dict[str, str], lay: Layout) -> None:
+    """Build three 5x5 tables for the first forecast year.
 
-def build_sensitivity(ws, cell_refs: dict[str, str], is_fcst_col_start: int) -> None:
-    """Build the Sensitivity Analysis sheet with multiple two-way sensitivity tables.
+      1. FCF            transaction growth x OpEx %
+      2. Net income     transaction growth x OpEx %
+      3. Total revenue  net interest growth x transaction growth
 
-    Creates 2D sensitivity tables to explore how valuation (or other key metrics)
-    varies with changes in two critical assumptions simultaneously.
-
-    Table 1 - OpEx % x Revenue Growth:
-      Rows: Operating Expenses % of Revenue (around opex_pct assumption +/-20%)
-      Cols: Year 1 Transaction Revenue Growth (around txn_growth_y1 +/-50%)
-      Cell Values: FY2026E FCF under each scenario
-
-    Table 2 - Net Income Margin % x Revenue Growth:
-      Rows: OpEx % assumption variations
-      Cols: Txn growth variations
-      Cell Values: FY2026E Net Income under each scenario
-
-    Table 3 - NI Growth x Txn Growth:
-      Rows: Net Interest Revenue Growth (interest-rate sensitivity)
-      Cols: Transaction Revenue Growth (volume sensitivity)
-      Cell Values: FY2026E Total Revenue under each scenario
-
-    Usage:
-      Allows stakeholders to understand which assumptions have greatest impact on
-      valuation, and where model is most/least sensitive to changes. Useful for
-      determining which inputs require highest precision in estimation.
-
-    Args:
-        ws: openpyxl Worksheet object for Sensitivity Analysis sheet.
-        cell_refs (dict): Map of assumption keys to cell references.
-        is_fcst_col_start (int): First forecast column index on Income Statement.
-
-    Returns:
-        None (modifies worksheet in-place).
+    Each axis is the scenario's own assumption +/- steps, so the boxed center cell
+    equals the statement sheets in every scenario. Table 1 includes working capital.
     """
-    txn_r  = IS_ROW["Txn Revenue"]
-    ni_r   = IS_ROW["NI Revenue"]
-    oth_r  = IS_ROW["Other Revenue"]
+    year1 = FCST_YEARS[0]
+    for letter, width in zip("ABCDEFG", (50, 15, 15, 15, 15, 15, 15)):
+        ws.column_dimensions[letter].width = width
 
-    ltm_start_col = cl(is_fcst_col_start - 4)
-    ltm_end_col   = cl(is_fcst_col_start - 1)
+    _apply_title_row(ws, f"{TICKER} Sensitivity Analysis, {year1}", 7)
+    style_cell(
+        ws["A2"],
+        "$ in millions. The boxed center cell is the model's own case. "
+        "Everything not on an axis stays at its assumption.",
+        font=FONT_NOTE,
+    )
+    style_cell(
+        ws["A3"], "Axis steps: transaction growth, OpEx %, net interest growth", font=FONT_NOTE
+    )
+    for ref, step in (("B3", 0.10), ("C3", 0.05), ("D3", 0.10)):
+        _step_cell(ws, ref, step)
 
-    ltm_txn = f"SUM('Income Statement'!{ltm_start_col}{txn_r}:{ltm_end_col}{txn_r})"
-    ltm_ni  = f"SUM('Income Statement'!{ltm_start_col}{ni_r}:{ltm_end_col}{ni_r})"
-    ltm_oth = f"SUM('Income Statement'!{ltm_start_col}{oth_r}:{ltm_end_col}{oth_r})"
+    def fy_sum(row: str) -> str:
+        return (
+            f"SUM('Income Statement'!{lay.inc[BASE_QUARTERS[0]]}{IS_ROW[row]}"
+            f":{lay.inc[OPENING]}{IS_ROW[row]})"
+        )
 
-    sbc_ref          = cell_refs["sbc_pct_y1"]
-    da_ref           = cell_refs["da_pct"]
-    cogs_ref         = cell_refs["cogs_pct"]
-    tax_ref          = cell_refs["tax_rate_y1"]
-    capex_ref        = cell_refs["capex_pct"]
-    other_income_ref = cell_refs["other_income"]
-    ni_growth_ref    = cell_refs["ni_growth_y1"]
-    other_growth_ref = cell_refs["other_growth_y1"]
+    txn, opex, nii = (cell_refs[k] for k in ("txn_growth_y1", "opex_pct_y1", "ni_growth_y1"))
+    other_rev = lay.is_ref(year1, "Other Revenue")
+    sbc = cell_refs["sbc_pct_y1"]
 
-    # Axes for Tables 1 & 2
-    txn_growth_vals = [0.10, 0.20, 0.30, 0.40, 0.50]
-    opex_vals       = [0.32, 0.37, 0.42, 0.47, 0.52]
-    # Axes for Table 3 — centered on the ni_growth_y1 default (15%)
-    ni_growth_vals  = [-0.05, 0.05, 0.15, 0.25, 0.35]
+    # Revenue depends on the row only, so column G works it out once per row.
+    def net_income(r: int, opex_pct: str) -> str:
+        pretax = f"($G{r}*(1-{opex_pct}-{sbc})+{cell_refs['other_income']})"
+        return f"{pretax}-MAX({pretax},0)*{cell_refs['tax_rate_y1']}"
 
-    ws.column_dimensions["A"].width = 24
-    for ci in range(2, 7):
-        ws.column_dimensions[cl(ci)].width = 14
+    def fcf(r: int, opex_pct: str) -> str:
+        per_revenue = "+".join((sbc, cell_refs["da_pct"], cell_refs["pay_pct"]))
+        per_revenue += "".join(f"-{cell_refs[k]}" for k in ("capex_pct", "recv_pct"))
+        opening_wc = f"({lay.bs_ref(OPENING, 'Payables')}-{lay.bs_ref(OPENING, 'Receivables')})"
+        return f"{net_income(r, opex_pct)}+$G{r}*({per_revenue})-{opening_wc}"
 
-    # ---- Title ----
-    ws.row_dimensions[1].height = 22
-    c = ws.cell(row=1, column=1)
-    style_cell(c, f"{TICKER} — Sensitivity Analysis",
-               font=FONT_TITLE, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells("A1:F1")
-
-    style_cell(ws.cell(row=2, column=1),
-               "All values in $ millions. Revenue computed using per-segment LTM bases x "
-               "independent growth rates. Non-varied drivers held at Assumptions sheet inputs.",
-               font=FONT_NOTE)
-    ws.merge_cells("A2:F2")
-
-    def _write_table_header(hdr_row: int, col_axis_vals: list, col_header_label: str,
-                            row_axis_label: str):
-        """Write axis label cell + column header cells for one sensitivity table."""
-        c = ws.cell(row=hdr_row, column=1)
-        c.value = row_axis_label
-        c.font  = FONT_INPUT; c.fill = FILL_YELLOW
-        c.alignment = Alignment(horizontal="center")
-        for ci_idx, val in enumerate(col_axis_vals):
-            col_idx = 2 + ci_idx
-            c2 = ws.cell(row=hdr_row, column=col_idx)
-            c2.value = val; c2.font = FONT_INPUT; c2.fill = FILL_YELLOW
-            c2.number_format = NUM_PCT
-            c2.alignment = Alignment(horizontal="center")
-
-    def _total_rev(g_txn: str, g_ni: str, g_oth: str) -> str:
-        return (f"({ltm_txn}*(1+{g_txn})"
-                f"+{ltm_ni}*(1+{g_ni})"
-                f"+{ltm_oth}*(1+{g_oth}))")
-
-    # ====================================================================
-    # TABLE 1 — FCF  (rows 4–11)
-    # ====================================================================
-    ws.row_dimensions[4].height = 18
-    c = ws.cell(row=4, column=1)
-    style_cell(c, "FY2026E Free Cash Flow ($M)  —  Transaction Revenue Growth x OpEx %",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK), fill=FILL_SUBHDR)
-    ws.merge_cells("A4:F4")
-    style_cell(ws.cell(row=5, column=1),
-               "Row: Txn Rev Growth y1 (10–50%). Col: OpEx % ex-SBC. "
-               "NI Rev growth and Other Rev growth held at Assumptions inputs. "
-               "Note: WC changes excluded from FCF for simplicity (net WC drag ≈ (recv_pct − pay_pct) × ΔRevenue).",
-               font=FONT_NOTE)
-    ws.merge_cells("A5:F5")
-
-    _write_table_header(6, opex_vals, "OpEx %", "Txn Growth \\ OpEx")
-
-    for ri, g_val in enumerate(txn_growth_vals):
-        r = 7 + ri
-        ca = ws.cell(row=r, column=1)
-        ca.value = g_val; ca.font = FONT_INPUT; ca.fill = FILL_YELLOW
-        ca.number_format = NUM_PCT; ca.alignment = Alignment(horizontal="center")
-        for ci_idx in range(5):
-            col_idx = 2 + ci_idx
-            g_ref = f"$A{r}"
-            o_ref = f"{cl(col_idx)}$6"
-            tv = _total_rev(g_ref, ni_growth_ref, other_growth_ref)
-            # FCF = OI - Tax + Other Income + SBC add-back + D&A add-back - Capex
-            # Gross Profit = tv*(1-cogs); OI = GP - opex*tv - sbc*tv
-            oi_expr = f"{tv}*(1-{cogs_ref})-{tv}*{o_ref}-{tv}*{sbc_ref}"
-            fcf_formula = (
-                f"={oi_expr}"
-                f"-MAX({oi_expr},0)*{tax_ref}"
-                f"+{other_income_ref}"
-                f"+{tv}*{sbc_ref}"
-                f"+{tv}*{da_ref}"
-                f"-{tv}*{capex_ref}"
+    tables = [
+        (
+            "FCF",
+            "Free Cash Flow",
+            "Transaction growth (down) / OpEx % (across)",
+            (txn, "$B$3"),
+            (opex, "$C$3"),
+            fcf,
+        ),
+        (
+            "Net Income",
+            "Net Income",
+            "Transaction growth (down) / OpEx % (across)",
+            (txn, "$B$3"),
+            (opex, "$C$3"),
+            net_income,
+        ),
+        (
+            "Total Revenue",
+            "Total Revenue",
+            "Net interest growth (down) / transaction growth (across)",
+            (nii, "$D$3"),
+            (txn, "$B$3"),
+            lambda r, c: (
+                f"{fy_sum('Txn Revenue')}*(1+{c})+{fy_sum('NI Revenue')}*(1+$A{r})+{other_rev}"
+            ),
+        ),
+    ]
+    for key, title, axes, row_axis, col_axis, formula in tables:
+        axis_row = SENS_ROW[key]
+        _section_header(ws, axis_row - 2, f"{year1} {title}", 7)
+        style_cell(ws.cell(row=axis_row - 1, column=1), axes, font=FONT_NOTE)
+        _write_axes(ws, axis_row, "", *row_axis, *col_axis)
+        if key != "Total Revenue":
+            style_cell(
+                ws[f"G{axis_row}"],
+                "Revenue",
+                font=FONT_HDR,
+                fill=FILL_HEADER,
+                alignment=Alignment(horizontal="center"),
             )
-            c = ws.cell(row=r, column=col_idx)
-            c.value = fcf_formula; c.number_format = NUM_CURRENCY
-            c.font = FONT_FORMULA; c.fill = FILL_FCST
-            c.alignment = Alignment(horizontal="right")
-
-    # Base case: Txn 30% (ri=2 -> row 9), OpEx 42% (ci_idx=2 -> col 4=D)
-    ws.cell(row=9, column=4).border = Border(
-        top=_MEDIUM, left=_MEDIUM, right=_MEDIUM, bottom=_DOUBLE)
-    ws.conditional_formatting.add("B7:F11", ColorScaleRule(
-        start_type="min", start_color="FFC7CE",
-        mid_type="percentile", mid_value=50, mid_color="FFEB9C",
-        end_type="max", end_color="C6EFCE"))
-
-    # ====================================================================
-    # TABLE 2 — Net Income  (rows 13–20)
-    # ====================================================================
-    ws.row_dimensions[13].height = 18
-    c = ws.cell(row=13, column=1)
-    style_cell(c, "FY2026E Net Income ($M)  —  Transaction Revenue Growth x OpEx %",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK), fill=FILL_SUBHDR)
-    ws.merge_cells("A13:F13")
-    style_cell(ws.cell(row=14, column=1),
-               "Same axes as Table 1. NI includes Other Income (flat corporate interest/float income) net of tax, consistent with the Income Statement.",
-               font=FONT_NOTE)
-    ws.merge_cells("A14:F14")
-
-    _write_table_header(15, opex_vals, "OpEx %", "Txn Growth \\ OpEx")
-
-    for ri, g_val in enumerate(txn_growth_vals):
-        r = 16 + ri
-        ca = ws.cell(row=r, column=1)
-        ca.value = g_val; ca.font = FONT_INPUT; ca.fill = FILL_YELLOW
-        ca.number_format = NUM_PCT; ca.alignment = Alignment(horizontal="center")
-        for ci_idx in range(5):
-            col_idx = 2 + ci_idx
-            g_ref = f"$A{r}"
-            o_ref = f"{cl(col_idx)}$15"
-            tv = _total_rev(g_ref, ni_growth_ref, other_growth_ref)
-            # NI = OI - Tax + Other Income
-            oi_expr = f"{tv}*(1-{cogs_ref})-{tv}*{o_ref}-{tv}*{sbc_ref}"
-            ni_formula = (
-                f"={oi_expr}"
-                f"-MAX({oi_expr},0)*{tax_ref}"
-                f"+{other_income_ref}"
-            )
-            c = ws.cell(row=r, column=col_idx)
-            c.value = ni_formula; c.number_format = NUM_CURRENCY
-            c.font = FONT_FORMULA; c.fill = FILL_FCST
-            c.alignment = Alignment(horizontal="right")
-
-    # Base case: row 19, col D
-    ws.cell(row=19, column=4).border = Border(
-        top=_MEDIUM, left=_MEDIUM, right=_MEDIUM, bottom=_DOUBLE)
-    ws.conditional_formatting.add("B16:F20", ColorScaleRule(
-        start_type="min", start_color="FFC7CE",
-        mid_type="percentile", mid_value=50, mid_color="FFEB9C",
-        end_type="max", end_color="C6EFCE"))
-
-    # ====================================================================
-    # TABLE 3 — Total Revenue: Interest-Rate vs. Volume Sensitivity (rows 23–31)
-    # ====================================================================
-    ws.row_dimensions[23].height = 18
-    c = ws.cell(row=23, column=1)
-    style_cell(c, "FY2026E Total Revenue ($M)  —  NI Growth (rate) x Txn Growth (volume)",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK), fill=FILL_SUBHDR)
-    ws.merge_cells("A23:F23")
-    style_cell(ws.cell(row=24, column=1),
-               "Row: Net Interest Revenue growth (-5% to +35%; model default 15% highlighted). "
-               "Col: Transaction Revenue growth (10–50% — trading volume sensitivity). "
-               "Other Revenue held at Assumptions.",
-               font=FONT_NOTE)
-    ws.merge_cells("A24:F24")
-
-    _write_table_header(25, txn_growth_vals, "Txn Growth", "NI Growth \\ Txn Growth")
-
-    for ri, g_ni_val in enumerate(ni_growth_vals):
-        r = 26 + ri
-        ca = ws.cell(row=r, column=1)
-        ca.value = g_ni_val; ca.font = FONT_INPUT; ca.fill = FILL_YELLOW
-        ca.number_format = NUM_PCT; ca.alignment = Alignment(horizontal="center")
-        for ci_idx in range(5):
-            col_idx = 2 + ci_idx
-            g_ni_ref  = f"$A{r}"
-            g_txn_ref = f"{cl(col_idx)}$25"
-            tv = _total_rev(g_txn_ref, g_ni_ref, other_growth_ref)
-            rev_formula = f"={tv}"
-            c = ws.cell(row=r, column=col_idx)
-            c.value = rev_formula; c.number_format = NUM_CURRENCY
-            c.font = FONT_FORMULA; c.fill = FILL_FCST
-            c.alignment = Alignment(horizontal="right")
-
-    # Base case: NI growth=15% (model default) is row 28, Txn 30% is col D
-    ws.cell(row=28, column=4).border = Border(
-        top=_MEDIUM, left=_MEDIUM, right=_MEDIUM, bottom=_DOUBLE)
-    ws.conditional_formatting.add("B26:F30", ColorScaleRule(
-        start_type="min", start_color="FFC7CE",
-        mid_type="percentile", mid_value=50, mid_color="FFEB9C",
-        end_type="max", end_color="C6EFCE"))
+        for r in range(axis_row + 1, axis_row + 6):
+            for ci in range(2, 7):
+                _write_fcst_cell(ws, f"{cl(ci)}{r}", "=" + formula(r, f"{cl(ci)}${axis_row}"))
+            if key != "Total Revenue":
+                _write_fcst_cell(
+                    ws,
+                    f"G{r}",
+                    f"={fy_sum('Txn Revenue')}*(1+$A{r})"
+                    f"+{lay.is_ref(year1, 'NI Revenue')}+{other_rev}",
+                )
+        _finish_table(ws, axis_row)
 
 
 # ---------------------------------------------------------------------------
-# Model Integrity Checks (appended to Assumptions sheet)
+# Model Integrity Checks (appended to the Assumptions sheet)
 # ---------------------------------------------------------------------------
 
-def build_checks_section(
-    ws,
-    start_row: int,
-    is_fcst_col_start: int,
-    bs_fcst_col_start: int,
-    cf_fcst_col_start: int,
-) -> None:
-    """Append model integrity checks to the Assumptions sheet (below assumptions).
+CHECKS_TITLE = "Integrity Checks (all four forecast years, every value should be 0)"
 
-    Validates internal consistency across all three statements:
-      1. IS Revenue Sum: Verifies Total Revenue = Txn + NI + Other
-      2. IS Costs: Verifies Total Costs = OpEx (ex-SBC) + SBC
-      3. Net Income Formula: NI = OI - Tax Provision + Other Income
-      4. BS Check: Partial Assets ≈ Partial L+E (non-zero due to excluded items)
-      5. CF Check: Ending Cash = Prior + FCF + ΔDebt  (Cash Bridge)
 
-    All checks are formula-based. Passing checks show "PASS" (green fill, zero);
-    failing checks show the error amount (red fill, non-zero). This allows users
-    to quickly spot internal inconsistencies or formula errors.
+def build_checks_section(ws, start_row: int, lay: Layout) -> None:
+    """Append live checks below the assumptions.
 
-    Args:
-        ws: openpyxl Worksheet object for Assumptions sheet.
-        start_row (int): First row available for integrity checks block.
-        is_fcst_col_start (int): First forecast column index on Income Statement.
-        bs_fcst_col_start (int): First forecast column index on Balance Sheet.
-        cf_fcst_col_start (int): First forecast column index on Cash Flow.
-
-    Returns:
-        None (modifies worksheet in-place).
+    Each one compares two figures that reach their cell by different routes. None is
+    true by construction.
     """
-    checks_start = start_row
+    _apply_title_row(ws, CHECKS_TITLE, 4, row=start_row)
+    for ci, label in enumerate(["Check", "Value", "Status"], start=1):
+        style_cell(
+            ws.cell(row=start_row + 1, column=ci),
+            label,
+            font=FONT_HDR,
+            fill=FILL_HEADER,
+            alignment=Alignment(horizontal="left" if ci == 1 else "center"),
+        )
 
-    # Section title bar
-    ws.row_dimensions[checks_start].height = 20
-    c = ws.cell(row=checks_start, column=1)
-    style_cell(c, "Model Integrity Checks  (all values should = 0)",
-               font=FONT_TITLE, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells(f"A{checks_start}:C{checks_start}")
+    def worst(parts: list[str]) -> str:
+        return "=MAX(" + ",".join(f"ABS({p})" for p in parts) + ")"
 
-    # Column sub-headers
-    hdr_row = checks_start + 1
-    for col_idx, label, h_align in [
-        (1, "Check Description",  "left"),
-        (2, "Value ($M)",         "center"),
-        (3, "Status",             "center"),
-    ]:
-        style_cell(ws.cell(row=hdr_row, column=col_idx), label,
-                   font=FONT_HDR, fill=FILL_SUBHDR,
-                   alignment=Alignment(
-                       horizontal=h_align,
-                       indent=(1 if h_align == "left" else 0)
-                   ))
-
-    # Cross-sheet column letter references (FY2026E)
-    is_let  = cl(is_fcst_col_start)          # IS  FY2026E  (col P)
-    bs_this = cl(bs_fcst_col_start)          # BS  FY2026E  (col M)
-    bs_prev = cl(bs_fcst_col_start - 1)      # BS  last hist (col L)
-    cf_let  = cl(cf_fcst_col_start)          # CF  FY2026E  (col L)
-
+    final = FCST_YEARS[-1]
+    headline = f"Valuation!B{VAL_ROW['Price']}"
+    center = f"Valuation!D{VAL_ROW['grid_hdr'] + 3}"
+    sens = {key: f"'Sensitivity Analysis'!D{row + 3}" for key, row in SENS_ROW.items()}
+    year1 = FCST_YEARS[0]
     checks = [
         (
-            "Cash Bridge Check — ΔCash = FCF + ΔDebt (FY2026E; should be 0 in closed model)",
-            f"='Cash Flow'!{cf_let}{CF_ROW['Bridge Check']}",
+            "Balance sheet balances: assets = liabilities + equity",
+            worst([lay.bs_ref(y, "Check") for y in FCST_YEARS]),
         ),
         (
-            "FCF Integrity — FCF = CFO − Capex (FY2026E)",
-            (
-                f"='Cash Flow'!{cf_let}{CF_ROW['FCF']}"
-                f"-('Cash Flow'!{cf_let}{CF_ROW['CFO']}"
-                f"-'Cash Flow'!{cf_let}{CF_ROW['Capex']})"
+            "Balance Sheet cash = Cash Flow ending cash",
+            worst([lay.cf_ref(y, "Bridge Check") for y in FCST_YEARS]),
+        ),
+        (
+            "Net income = revenue - costs + other income - tax",
+            worst(
+                [
+                    f"{lay.is_ref(y, 'Net Income')}-({lay.is_ref(y, 'Txn Revenue')}+{lay.is_ref(y, 'NI Revenue')}"
+                    f"+{lay.is_ref(y, 'Other Revenue')}-{lay.is_ref(y, 'Operating Expenses')}"
+                    f"-{lay.is_ref(y, 'SBC')}+{lay.is_ref(y, 'Other Income')}-{lay.is_ref(y, 'Tax Provision')})"
+                    for y in FCST_YEARS
+                ]
             ),
         ),
         (
-            "Revenue Segments — Txn + NI + Other = Total Revenue (FY2026E)",
-            (
-                f"='Income Statement'!{is_let}{IS_ROW['Total Revenue']}"
-                f"-('Income Statement'!{is_let}{IS_ROW['Txn Revenue']}"
-                f"+'Income Statement'!{is_let}{IS_ROW['NI Revenue']}"
-                f"+'Income Statement'!{is_let}{IS_ROW['Other Revenue']})"
+            "Equity change over 4 years = net income + SBC",
+            f"=ABS({lay.bs_ref(final, 'Equity')}-{lay.bs_ref(OPENING, 'Equity')}"
+            f"-{lay.is_sum(FCST_YEARS, 'Net Income')}-{lay.is_sum(FCST_YEARS, 'SBC')})",
+        ),
+        (
+            f"FY{LAST_ACTUAL_YEAR} segments add up to reported total revenue",
+            worst(
+                [
+                    f"{lay.is_ref(q, 'Total Revenue')}-{lay.is_ref(q, 'Txn Revenue')}"
+                    f"-{lay.is_ref(q, 'NI Revenue')}-{lay.is_ref(q, 'Other Revenue')}"
+                    for q in BASE_QUARTERS
+                ]
             ),
         ),
         (
-            "Equity Roll-Forward — Equity_t = Equity_{t-1} + Net Income (FY2026E)",
-            (
-                f"='Balance Sheet'!{bs_this}{BS_ROW['Equity']}"
-                f"-'Balance Sheet'!{bs_prev}{BS_ROW['Equity']}"
-                f"-'Income Statement'!{is_let}{IS_ROW['Net Income']}"
+            "Headline DCF = center of the WACC x growth grid",
+            f"=IF(ISNUMBER({headline}),ABS({headline}-{center}),IF({headline}={center},0,1))",
+        ),
+        (
+            "Sensitivity centers = FCF, net income and revenue on the statements",
+            worst(
+                [
+                    f"{sens['FCF']}-{lay.cf_ref(year1, 'FCF')}",
+                    f"{sens['Net Income']}-{lay.is_ref(year1, 'Net Income')}",
+                    f"{sens['Total Revenue']}-{lay.is_ref(year1, 'Total Revenue')}",
+                ]
             ),
         ),
     ]
-
-    check_rows: list[int] = []
-    for i, (desc, formula) in enumerate(checks):
-        r = hdr_row + 1 + i
-        check_rows.append(r)
-        # 30pt for rows that need 2 lines; row 78 (short text) left at auto-height.
-        if i != 1:
-            ws.row_dimensions[r].height = 30
-
-        # Description label — wrap_text so long descriptions are fully visible
-        style_cell(ws.cell(row=r, column=1), desc,
-                   font=FONT_FORMULA,
-                   alignment=Alignment(horizontal="left", indent=1,
-                                       wrap_text=True, vertical="center"))
-
-        # Formula value cell (should = 0)
-        vc = ws.cell(row=r, column=2)
-        vc.value         = formula
-        vc.number_format = NUM_CURRENCY
-        vc.font          = FONT_BOLD
-        vc.alignment     = Alignment(horizontal="right")
-        vc.border        = Border(bottom=_THIN)
-
-        # Status cell: tolerance-based (ABS < 0.01 = $10k) to handle floating-point rounding
-        sc = ws.cell(row=r, column=3)
-        sc.value     = f'=IF(ABS(B{r})<0.01,"\u2713 PASS","\u2717 FAIL")'
-        sc.font      = FONT_BOLD
-        sc.alignment = Alignment(horizontal="center")
-        sc.border    = Border(bottom=_THIN)
-
-    # Conditional formatting — col B: green if |val|<0.01, red otherwise
-    # Use tolerance to avoid false FAIL from floating-point rounding (~1e-13)
-    for r in check_rows:
-        ws.conditional_formatting.add(
-            f"B{r}",
-            FormulaRule(
-                formula=[f"ABS($B${r})<0.01"],
-                fill=FILL_GREEN_CF))
-        ws.conditional_formatting.add(
-            f"B{r}",
-            FormulaRule(
-                formula=[f"ABS($B${r})>=0.01"],
-                fill=FILL_RED_CF))
-
-        # Column C: inherit color from column B value
-        ws.conditional_formatting.add(
-            f"C{r}",
-            FormulaRule(
-                formula=[f"ABS($B${r})<0.01"],
-                font=Font(name="Calibri", size=10, bold=True, color="375623"),
-                fill=FILL_GREEN_CF,
-            ))
-        ws.conditional_formatting.add(
-            f"C{r}",
-            FormulaRule(
-                formula=[f"ABS($B${r})>=0.01"],
-                font=Font(name="Calibri", size=10, bold=True, color="9C0006"),
-                fill=FILL_RED_CF,
-            ))
-
-    # Explanatory footnote
-    note_r = hdr_row + len(checks) + 2
-    style_cell(ws.cell(row=note_r, column=1),
-               "All checks should display 0 / ✓ PASS in a properly integrated model. "
-               "A non-zero / ✗ FAIL indicates a broken cross-sheet formula linkage. "
-               "Checks reference FY2026E forecast columns only.",
-               font=FONT_NOTE)
+    for r, (label, formula) in enumerate(checks, start=start_row + 2):
+        style_cell(ws.cell(row=r, column=1), label, font=FONT_FORMULA)
+        style_cell(
+            ws.cell(row=r, column=2),
+            formula,
+            font=FONT_BOLD,
+            num_format=NUM_CHECK,
+            alignment=Alignment(horizontal="center"),
+        )
+        style_cell(
+            ws.cell(row=r, column=3),
+            f'=IF(B{r}<0.01,"PASS","FAIL")',
+            font=FONT_BOLD,
+            alignment=Alignment(horizontal="center"),
+        )
+    first, last = start_row + 2, start_row + 1 + len(checks)
+    _pass_fail_format(ws, f"B{first}:C{last}", f"$B{first}")
 
 
 # ---------------------------------------------------------------------------
-# CSV row validation gate (called from main before building)
+# Sheet 7: Model Guide
 # ---------------------------------------------------------------------------
 
-_REQUIRED_IS_ROWS = [
-    "Total Revenue",
-    "Transaction-based Revenue",
-    "Net Interest Revenue",
-    "Other Revenue",
-    "Operating Expenses",
-    "Stock-Based Compensation",
-    "Net Income",
-]
-_REQUIRED_BS_ROWS = ["Cash & Cash Equivalents", "Stockholders' Equity"]
-_REQUIRED_CF_ROWS = ["Cash from Operations", "Free Cash Flow"]
 
+def build_model_guide(ws, cell_refs: dict[str, str], lay: Layout) -> None:
+    """Build the Model Guide: headline results, navigation, key inputs, limitations.
 
-def _validate_csv_rows(
-    df_is: pd.DataFrame,
-    df_bs: pd.DataFrame,
-    df_cf: pd.DataFrame,
-) -> None:
-    """Raise ValueError if any required row is absent from the model CSVs.
-
-    Called before the workbook is opened so that missing data causes a fast,
-    clear failure rather than a silent empty sheet or a KeyError buried inside
-    a builder function.
+    Every number on this sheet is a link, so it cannot drift from the model.
     """
-    for row in _REQUIRED_IS_ROWS:
-        if row not in df_is.index:
-            raise ValueError(
-                f"Income Statement CSV missing required row: '{row}'. "
-                "Re-run make transform to regenerate."
-            )
-    for row in _REQUIRED_BS_ROWS:
-        if row not in df_bs.index:
-            raise ValueError(
-                f"Balance Sheet CSV missing required row: '{row}'. "
-                "Re-run make transform to regenerate."
-            )
-    for row in _REQUIRED_CF_ROWS:
-        if row not in df_cf.index:
-            raise ValueError(
-                f"Cash Flow CSV missing required row: '{row}'. "
-                "Re-run make transform to regenerate."
+    for letter, width in zip("ABCDEF", (44, 17, 17, 17, 17, 17)):
+        ws.column_dimensions[letter].width = width
+    _apply_title_row(ws, f"{TICKER} Model Guide", 6)
+
+    def header(row: int, labels: list[str]) -> None:
+        for ci in range(1, 7):
+            label = labels[ci - 1] if ci <= len(labels) else ""
+            style_cell(
+                ws.cell(row=row, column=ci),
+                label,
+                font=FONT_HDR,
+                fill=FILL_HEADER,
+                alignment=Alignment(horizontal="left" if ci == 1 else "center"),
             )
 
-
-def _validate_csv_completeness(
-    df_is: "pd.DataFrame",
-    df_bs: "pd.DataFrame",
-    df_cf: "pd.DataFrame",
-) -> None:
-    """Abort if any CSV appears to be partially written (all-NaN latest column).
-
-    A transform step that crashes mid-write can produce a CSV with correct
-    column headers but empty data rows.  Checking the most-recent column
-    catches this before the model builder silently produces blank forecasts.
-    """
-    for df, label in ((df_is, "IS"), (df_bs, "BS"), (df_cf, "CF")):
-        if df.empty or len(df.columns) == 0:
-            continue
-        latest_col = df.columns[-1]
-        non_null_pct = float(df[latest_col].notna().mean())
-        if non_null_pct < 0.30:
-            raise ValueError(
-                f"[COMPLETENESS] {label} CSV column '{latest_col}' has only "
-                f"{non_null_pct:.0%} non-null values — the CSV may be partially "
-                "written. Re-run: make transform"
-            )
-
-
-# Manifest validation helper
-# ---------------------------------------------------------------------------
-
-def _validate_manifest(
-    df_is: "pd.DataFrame",
-    df_bs: "pd.DataFrame",
-    df_cf: "pd.DataFrame",
-) -> None:
-    """Compare loaded CSVs against data/manifest.json written by the transform step.
-
-    Compares full period label lists (not just counts) and **raises RuntimeError**
-    if they diverge — a mismatch means the user ran ``make extract`` or edited
-    CSVs without re-running ``make transform``, so the manifest is stale and the
-    model would be built from inconsistent data.
-
-    If manifest.json is absent (e.g., first run) the check is silently skipped.
-    """
-    import json
-    manifest_path = DATA_DIR / "manifest.json"
-    if not manifest_path.exists():
-        return
-    try:
-        with open(manifest_path) as fh:
-            manifest = json.load(fh)
-        stmts = manifest.get("statements", {})
-        for key, df, label in (
-            ("IS", df_is, "Income Statement"),
-            ("BS", df_bs, "Balance Sheet"),
-            ("CF", df_cf, "Cash Flow"),
-        ):
-            expected_periods = stmts.get(key, {}).get("periods", [])
-            actual_periods   = list(df.columns)
-            if expected_periods and expected_periods != actual_periods:
-                extra   = [p for p in actual_periods   if p not in expected_periods]
-                missing = [p for p in expected_periods if p not in actual_periods]
-                raise RuntimeError(
-                    f"[MANIFEST MISMATCH] {label}: period labels in the CSV differ "
-                    "from manifest.json — the transform step is likely stale. "
-                    "Re-run 'make transform' to regenerate consistent data."
-                    + (f"  Extra in CSV: {extra}"     if extra   else "")
-                    + (f"  Missing in CSV: {missing}" if missing else "")
-                )
-    except (OSError, ValueError, KeyError) as e:
-        logger.warning("  [MANIFEST] Could not read manifest.json (%s: %s) — skipping check",
-                       type(e).__name__, e)
-
-
-# ---------------------------------------------------------------------------
-# Scenario helper
-# ---------------------------------------------------------------------------
-
-def _apply_scenario(
-    spec: list,
-    overrides: dict,
-) -> list:
-    """Return a copy of ASSUMPTIONS_SPEC with scenario override values applied."""
-    result = []
-    for item in spec:
-        if item is None or item[1] is None or item[3] is None:
-            result.append(item)
-        elif item[3] in overrides:
-            label, _, is_pct, key = item
-            result.append((label, overrides[key], is_pct, key))
-        else:
-            result.append(item)
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Sheet 7 — Model Guide
-# ---------------------------------------------------------------------------
-
-def build_model_guide(ws) -> None:
-    """Build the Model Guide sheet with navigation and key information.
-
-    Provides a one-stop reference for model users:
-      * Quick links to each sheet for navigation
-      * Summary of key assumptions and their current values
-      * Explanation of color-coding and styling conventions
-      * Audit trail: what data sources were used, model version, last update
-      * Instructions for updating assumptions and running scenarios
-
-    Helps new users understand model structure and reduces support burden.
-
-    Args:
-        ws: openpyxl Worksheet object for Model Guide sheet.
-
-    Returns:
-        None (modifies worksheet in-place).
-    """
-    ws.column_dimensions["A"].width = 35
-    ws.column_dimensions["B"].width = 22
-    ws.column_dimensions["C"].width = 20
-    ws.column_dimensions["D"].width = 40
-
-    # Row 1 – title bar
-    ws.row_dimensions[1].height = 24
-    style_cell(ws["A1"], f"{TICKER} Financial Model — Quick Reference Guide",
-               font=FONT_TITLE, fill=FILL_HEADER,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells("A1:D1")
-
-    # ------------------------------------------------------------------ #
-    # Navigation section (rows 3–11)
-    # ------------------------------------------------------------------ #
     row = 3
-    ws.row_dimensions[row].height = 16
-    c = ws.cell(row=row, column=1)
-    style_cell(c, "Navigation",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells(f"A{row}:D{row}")
+    _section_header(ws, row, "Headline Results ($ in millions)", 6)
+    header(row + 1, ["", f"FY{LAST_ACTUAL_YEAR}A", *FCST_YEARS])
+    row += 2
+    for label, sheet, key in (
+        ("Total Revenue", "inc", "Total Revenue"),
+        ("Operating Income", "inc", "Operating Income"),
+        ("Net Income", "inc", "Net Income"),
+        ("Free Cash Flow *", "cash", "FCF"),
+    ):
+        one, many = (lay.is_ref, lay.is_sum) if sheet == "inc" else (lay.cf_ref, lay.cf_sum)
+        _row_label(ws, row, label)
+        _write_hist_cell(ws, f"B{row}", f"={many(BASE_QUARTERS, key)}")
+        for i, period in enumerate(FCST_YEARS):
+            _write_fcst_cell(ws, f"{cl(3 + i)}{row}", f"={one(period, key)}")
+        row += 1
+    _footnotes(
+        ws,
+        row,
+        [
+            f"* FY{LAST_ACTUAL_YEAR} FCF includes customer cash and securities lending. "
+            "Forecast FCF is corporate only. Do not compare them."
+        ],
+        6,
+    )
 
-    # Column headers
-    row += 1
-    ws.row_dimensions[row].height = 16
-    for col, label in [(1, "Sheet"), (2, "Purpose")]:
-        c = ws.cell(row=row, column=col)
-        style_cell(c, label, font=FONT_HDR, fill=FILL_HEADER,
-                   alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells(f"B{row}:D{row}")
+    row += 2
+    header(row, ["Value per Share ($)"])
+    for label, key in (
+        ("DCF, SBC added back (headline)", "Sum DCF"),
+        ("DCF, SBC as a cost", "Sum DCF ex SBC"),
+        ("Exit EV / EBITDA, discounted", "Sum EBITDA"),
+        ("Exit EV / Revenue, discounted", "Sum Revenue"),
+    ):
+        row += 1
+        _row_label(ws, row, label)
+        _write_fcst_cell(ws, f"B{row}", f"=Valuation!B{VAL_ROW[key]}", num_format=NUM_EPS)
 
-    nav_rows = [
-        ("Model Guide",          "This sheet — navigation and reference"),
-        ("Assumptions",          "All model inputs (blue/yellow cells). Edit here to change the model."),
-        ("Income Statement",     "14Q actuals + 4Y forecast. COGS, gross profit, per-segment revenue, margins."),
-        ("Balance Sheet",        "Cash rolls from FCF; Debt = revolver plug; Equity += NI each year."),
-        ("Cash Flow",            "CFO = NI + SBC + D&A; FCF = CFO - Capex. Historical D&A from XBRL."),
-        ("Valuation",            "DCF (mid-year toggle), exit multiples (EBITDA + Revenue), WACC sensitivity."),
-        ("Sensitivity Analysis", "5x5 tables: FCF / NI / Revenue across growth & cost inputs."),
+    row += 2
+    _section_header(ws, row, "Sheets", 6)
+    for name, purpose in (
+        (
+            "Assumptions",
+            "Every input, with the last actual year beside it. Integrity checks at the bottom.",
+        ),
+        ("Income Statement", "Quarterly actuals, then four forecast years by revenue segment."),
+        ("Balance Sheet", "Actuals and forecast, with a balance check that is not a plug."),
+        ("Cash Flow", "CFO = net income + SBC + D&A + working capital. FCF = CFO - capex."),
+        ("Valuation", "DCF two ways, exit multiples, WACC x terminal growth grid."),
+        ("Sensitivity Analysis", "Year 1 FCF, net income and revenue tables."),
+    ):
+        row += 1
+        style_cell(
+            ws.cell(row=row, column=1),
+            name,
+            font=FONT_BOLD,
+            alignment=Alignment(horizontal="left", indent=1),
+        )
+        style_cell(ws.cell(row=row, column=2), purpose, font=FONT_FORMULA)
+
+    row += 2
+    _section_header(ws, row, "Limitations", 6)
+    for text in (
+        "Growth rates, margins, WACC and multiples are judgment. They are not guidance or consensus.",
+        "The share count is static. Dilution from SBC, buybacks and dividends are not modeled.",
+        "The terminal value is most of the DCF. See its share on the Valuation sheet.",
+        "Tax is a flat 21% with no credit for net operating losses.",
+        "Securities loaned and customer balances are held flat. Net interest revenue is not tied to them.",
+        "Other income is flat, so the cash the model builds up earns nothing extra.",
+        "Interest on corporate cash is in net interest revenue and the cash is in net debt. See Valuation.",
+        "Adj. EBITDA adds SBC back. It is not a GAAP measure.",
+        "Shaded orange cells are estimates or carried-forward balances, not reported figures.",
+    ):
+        row += 1
+        style_cell(
+            ws.cell(row=row, column=1),
+            text,
+            font=FONT_FORMULA,
+            alignment=Alignment(horizontal="left", indent=1),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Input checks
+# ---------------------------------------------------------------------------
+
+_REQUIRED_ROWS = {
+    "Income Statement": [
+        "Transaction-based Revenue",
+        "Net Interest Revenue",
+        "Other Revenue",
+        "Total Revenue",
+        "Operating Expenses",
+        "Stock-Based Compensation",
+        "Tax Provision",
+        "Net Income",
+    ],
+    "Balance Sheet": [
+        "Cash & Cash Equivalents",
+        "Restricted Cash",
+        "Receivables",
+        "Payables",
+        "Securities Loaned",
+        "Corporate Debt",
+        "Stockholders' Equity",
+    ],
+    "Cash Flow": [
+        "Depreciation & Amortization",
+        "Cash from Operations",
+        "Capital Expenditures",
+        "Free Cash Flow",
+    ],
+}
+
+
+def _validate_csv(frames: dict[str, pd.DataFrame]) -> None:
+    """Stop early if a row or a number the forecast starts from is missing.
+
+    The forecast needs all four quarters of the last actual year and a complete
+    opening balance sheet. A blank there would read as zero in Excel.
+    """
+    for name, df in frames.items():
+        missing_rows = [r for r in _REQUIRED_ROWS[name] if r not in df.index]
+        if missing_rows:
+            raise ValueError(f"{name} CSV is missing rows {missing_rows}. Re-run make transform.")
+        needed = [OPENING] if name == "Balance Sheet" else BASE_QUARTERS
+        missing_periods = [p for p in needed if p not in df.columns]
+        if missing_periods:
+            raise ValueError(
+                f"{name} CSV has no {missing_periods}. The forecast starts from "
+                f"FY{LAST_ACTUAL_YEAR}, so all of it must be in the data."
+            )
+        blank = [f"{r} {p}" for r in _REQUIRED_ROWS[name] for p in needed if pd.isna(df.loc[r, p])]
+        if blank:
+            raise ValueError(
+                f"{name} CSV has blanks the model starts from: {blank}. "
+                "Fill them in from the filing, then re-run with --skip-extract."
+            )
+
+
+def _load_manifest(frames: dict[str, pd.DataFrame]) -> Flags:
+    """Check the CSVs against manifest.json and return the cells it marks as filled in."""
+    path = DATA_DIR / "manifest.json"
+    if not path.exists():
+        logger.warning("  manifest.json not found. Estimated cells cannot be marked.")
+        return {}
+    statements = json.loads(path.read_text()).get("statements", {})
+    flags: Flags = {}
+    for key, name in (("IS", "Income Statement"), ("BS", "Balance Sheet"), ("CF", "Cash Flow")):
+        entry = statements.get(key, {})
+        if entry.get("periods") != list(frames[name].columns):
+            raise RuntimeError(
+                f"[MANIFEST MISMATCH] {name}: periods in the CSV differ from "
+                "manifest.json. Re-run make transform."
+            )
+        flags.update({(c["line"], c["period"]): c["kind"] for c in entry.get("filled_cells", [])})
+    return flags
+
+
+# ---------------------------------------------------------------------------
+# Scenarios
+# ---------------------------------------------------------------------------
+
+SCENARIOS = ("bull", "base", "bear")
+
+
+def apply_scenario(overrides: dict, name: str = "scenario") -> list:
+    """Return ASSUMPTIONS_SPEC with overrides applied. Rejects unknown keys and bad values."""
+    unknown = set(overrides) - set(ASSUMPTION_BOUNDS)
+    if unknown:
+        raise ValueError(
+            f"Scenario '{name}' has unknown assumption key(s): {sorted(unknown)}. "
+            f"Valid keys are: {sorted(ASSUMPTION_BOUNDS)}"
+        )
+    for key, value in overrides.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Scenario '{name}': {key}={value!r} is not a number")
+        low, high = ASSUMPTION_BOUNDS[key]
+        if not low <= value <= high:
+            raise ValueError(f"Scenario '{name}': {key}={value} is outside {low} to {high}")
+    return [
+        item
+        if item is None or item[3] not in overrides
+        else (item[0], overrides[item[3]], item[2], item[3])
+        for item in ASSUMPTIONS_SPEC
     ]
 
-    for i, (sheet_name, purpose) in enumerate(nav_rows):
-        row += 1
-        fill = FILL_GREY if i % 2 == 0 else FILL_NONE
-        c_sheet = ws.cell(row=row, column=1)
-        style_cell(c_sheet, sheet_name,
-                   font=FONT_FORMULA,
-                   fill=fill,
-                   alignment=Alignment(horizontal="left", vertical="center", indent=1))
-        c_purpose = ws.cell(row=row, column=2)
-        style_cell(c_purpose, purpose,
-                   font=FONT_FORMULA,
-                   fill=fill,
-                   alignment=Alignment(horizontal="left", vertical="center", indent=1, wrap_text=True))
-        ws.merge_cells(f"B{row}:D{row}")
 
-    # ------------------------------------------------------------------ #
-    # Key Assumptions section
-    # ------------------------------------------------------------------ #
-    row += 2   # blank spacer + section header
-    ws.row_dimensions[row].height = 16
-    c = ws.cell(row=row, column=1)
-    style_cell(c, "Key Assumptions",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells(f"A{row}:D{row}")
+def load_scenario(name: str) -> list:
+    """Read a scenario from config/scenarios.yaml and return the full assumption spec."""
+    with open(REPO_ROOT / "config" / "scenarios.yaml") as fh:
+        scenarios = yaml.safe_load(fh)
+    return apply_scenario(scenarios[name] or {}, name)
 
-    # Column headers
-    row += 1
-    ws.row_dimensions[row].height = 16
-    for col, label in [(1, "Driver"), (2, "Default"), (3, "Range"), (4, "Notes")]:
-        c = ws.cell(row=row, column=col)
-        style_cell(c, label, font=FONT_HDR, fill=FILL_HEADER,
-                   alignment=Alignment(horizontal="left", vertical="center", indent=1))
 
-    key_assumptions = [
-        ("Txn Rev Growth FY2026E",         "30%",  "10%-50%",  "Driven by crypto/equities volumes"),
-        ("Net Interest Rev Growth FY2026E", "15%",  "0%-30%",   "Sensitive to Fed funds rate"),
-        ("COGS % of Revenue",             "15%",  "10%-25%",  "Txn rebates, clearing, execution costs"),
-        ("OpEx % (steps down FY26-29)",    "42-37%", "30%-55%", "Reflects operating leverage thesis"),
-        ("SBC % (steps down FY26-29)",     "7-6%", "4%-10%",   "Declining as revenue scales"),
-        ("Effective Tax Rate FY2026E",     "5%",   "0%-25%",   "NOL carryforward ~$2B; ramps to 21%"),
-        ("WACC",                           "12%",  "8%-16%",   "See WACC sensitivity in Valuation"),
-        ("Terminal Growth Rate",           "3%",   "1%-5%",    "Retail investing + crypto secular growth"),
-        ("Capex % of Revenue",            "1.0%", "0.3%-2%",  "Data centers, tech infrastructure"),
-        ("Mid-Year Convention",           "Yes",   "Yes/No",   "Toggle on Assumptions sheet"),
-    ]
-
-    for i, (driver, default, rng, notes) in enumerate(key_assumptions):
-        row += 1
-        fill = FILL_GREY if i % 2 == 0 else FILL_NONE
-        for col, val in [(1, driver), (2, default), (3, rng), (4, notes)]:
-            c = ws.cell(row=row, column=col)
-            style_cell(c, val,
-                       font=FONT_FORMULA,
-                       fill=fill,
-                       alignment=Alignment(horizontal="left", vertical="center", indent=1))
-
-    # ------------------------------------------------------------------ #
-    # Limitations & Disclaimers section
-    # ------------------------------------------------------------------ #
-    row += 2   # blank spacer + section header
-    ws.row_dimensions[row].height = 16
-    c = ws.cell(row=row, column=1)
-    style_cell(c, "Limitations & Disclaimers",
-               font=Font(name="Calibri", size=10, bold=True, color=C_BLACK),
-               fill=FILL_SUBHDR,
-               alignment=Alignment(horizontal="left", vertical="center", indent=1))
-    ws.merge_cells(f"A{row}:D{row}")
-
-    limitations = [
-        "1.  D&A is modeled as % of revenue, not an asset depreciation schedule.",
-        "2.  Working Capital: 'Receivables & Settlement Assets' includes brokerage settlement receivables, "
-        "margin loans, and user receivables (high ratio vs. typical operating co is expected).",
-        "3.  Total Debt now excludes securities-lending collateral liabilities (removed in v2). "
-        "Prior versions double-counted these as corporate debt.",
-        "4.  Share count is static; does not model incremental SBC dilution or option exercises.",
-        "5.  Q4 2025 Balance Sheet is forward-filled from Q3 2025 (10-K not yet filed at build time). "
-        "Update BS when Q4 2025 10-K is available.",
-        "6.  Segment revenue is unavailable for Q3 2022, Q4 2022, and partially Q1 2023 "
-        "(pre-reporting / XBRL sparsity). Cells left blank intentionally.",
-        "7.  Q4 2022 Cash Flow Statement (SBC, CFO, Capex, FCF) is sparse in XBRL; "
-        "left blank rather than estimated.",
-        "8.  Terminal Growth Rate at 3% reflects HOOD's position in structurally growing markets "
-        "(retail investing penetration, crypto adoption) with pricing power from network effects.",
-        "9.  Adj. EBITDA = OI + SBC + D&A (non-GAAP). Standard tech/fintech convention. "
-        "Not equivalent to GAAP EBITDA (NI + Tax + Interest + D&A).",
-    ]
-
-    for lim_text in limitations:
-        row += 1
-        c = ws.cell(row=row, column=1)
-        style_cell(c, lim_text,
-                   font=FONT_NOTE,
-                   fill=FILL_NONE,
-                   alignment=Alignment(horizontal="left", vertical="center",
-                                       indent=1, wrap_text=True))
-        ws.row_dimensions[row].height = 15
-        ws.merge_cells(f"A{row}:D{row}")
+def workbook_path(scenario: str = "base") -> Path:
+    """Where the workbook for a scenario is written."""
+    suffix = "" if scenario == "base" else f"_{scenario}"
+    return OUTPUT_DIR / f"{TICKER}_Financial_Model{suffix}.xlsx"
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def main() -> None:
-    """Main entry point: orchestrate entire Excel model build pipeline.
 
-    Workflow:
-      1. Parse command-line arguments (--scenario flag)
-      2. Load scenario overrides from scenarios.yaml (if bull/bear selected)
-      3. Validate scenario keys and bounds before touching Excel
-      4. Load CSV data files (IS, BS, CF)
-      5. Validate CSV structure, row names, and minimum data requirements
-      6. Calculate forecast column start indices based on actual CSV column counts
-      7. Create Workbook and build all 7 sheets in sequence
-      8. Save to output file with scenario suffix (if applicable)
+def build(scenario: str = "base") -> Path:
+    """Build the workbook for one scenario and return its path."""
+    logger.info("%s Excel Model Builder (%s case)", TICKER, scenario)
+    spec = load_scenario(scenario)
 
-    Error Handling:
-      * Missing CSVs: instructs user to run hood_data_transform.py first
-      * Invalid scenario keys: lists valid keys from ASSUMPTIONS_SPEC
-      * Non-numeric scenario values: rejects mixed types
-      * Assumption bounds violations: prevents Excel generation to avoid bad models
-      * Insufficient historical quarters: ensures minimum data for credible forecasts
-
-    Returns:
-        None (exits with code 1 on validation failure, 0 on success).
-    """
-    import argparse
-
-    import yaml
-
-    parser = argparse.ArgumentParser(description="Build HOOD Excel Model")
-    parser.add_argument("--scenario", choices=["bull", "base", "bear"], default="base",
-                        help="Named scenario to apply (bull/base/bear). Default: base.")
-    args = parser.parse_args()
-    scenario_name = args.scenario
-
-    logger.info("%s Excel Model Builder", TICKER)
-    logger.info("=" * 44)
-
-    # ---- Load scenario overrides ----
-    scenario_overrides: dict = {}
-    if scenario_name != "base":
-        scenarios_path = REPO_ROOT / "config" / "scenarios.yaml"
-        with open(scenarios_path) as fh:
-            all_scenarios = yaml.safe_load(fh)
-        raw_overrides = all_scenarios.get(scenario_name, {}) or {}
-
-        # Validate that every key in the scenario file corresponds to a real
-        # assumption in ASSUMPTIONS_SPEC.  A typo (e.g. "txn_grwoth_y1") would
-        # otherwise silently apply zero overrides and run the base case instead.
-        valid_keys = {
-            item[3]
-            for item in ASSUMPTIONS_SPEC
-            if item is not None and item[3] is not None
-        }
-        unknown = set(raw_overrides) - valid_keys
-        if unknown:
-            raise ValueError(
-                f"Scenario '{scenario_name}' in scenarios.yaml contains unknown "
-                f"assumption key(s): {sorted(unknown)}.  "
-                f"Valid keys are: {sorted(valid_keys)}"
-            )
-        non_numeric = [
-            f"{k}={v!r}"
-            for k, v in raw_overrides.items()
-            if not isinstance(v, (int, float))
-        ]
-        if non_numeric:
-            raise ValueError(
-                f"Scenario '{scenario_name}' contains non-numeric override value(s): "
-                + ", ".join(non_numeric)
-                + ".  All assumption values must be int or float."
-            )
-        scenario_overrides = raw_overrides
-        logger.info(
-            "  Applying scenario: %s — overrides: %s",
-            scenario_name,
-            {k: v for k, v in scenario_overrides.items()},
-        )
-
-    # Pre-build assumption bounds guard — catches out-of-range scenario overrides
-    # before any Excel file is touched.  Mirrors the post-build bounds check in
-    # validate_model.py but runs early so the user gets an immediate error.
-    _GROWTH_BOUNDS  = (-0.50, 2.00)
-    _TAX_BOUNDS     = (0.00,  0.50)
-    _PCT_BOUNDS     = (0.00,  1.00)
-    _WACC_BOUNDS    = (0.05,  0.30)
-    _TGR_BOUNDS     = (0.00,  0.10)
-
-    # (lo, hi, is_pct) — is_pct controls display formatting in error messages
-    _BOUNDS_MAP: dict[str, tuple[float, float, bool]] = {
-        # Revenue growth rates
-        "txn_growth_y1": (*_GROWTH_BOUNDS, True), "txn_growth_y2": (*_GROWTH_BOUNDS, True),
-        "txn_growth_y3": (*_GROWTH_BOUNDS, True), "txn_growth_y4": (*_GROWTH_BOUNDS, True),
-        "ni_growth_y1":  (*_GROWTH_BOUNDS, True), "ni_growth_y2":  (*_GROWTH_BOUNDS, True),
-        "ni_growth_y3":  (*_GROWTH_BOUNDS, True), "ni_growth_y4":  (*_GROWTH_BOUNDS, True),
-        "other_growth_y1": (*_GROWTH_BOUNDS, True), "other_growth_y2": (*_GROWTH_BOUNDS, True),
-        "other_growth_y3": (*_GROWTH_BOUNDS, True), "other_growth_y4": (*_GROWTH_BOUNDS, True),
-        # Cost structure (percentages of revenue)
-        "cogs_pct":      (*_PCT_BOUNDS, True),
-        "opex_pct_y1":   (*_PCT_BOUNDS, True), "opex_pct_y2": (*_PCT_BOUNDS, True),
-        "opex_pct_y3":   (*_PCT_BOUNDS, True), "opex_pct_y4": (*_PCT_BOUNDS, True),
-        "sbc_pct_y1":    (*_PCT_BOUNDS, True), "sbc_pct_y2":  (*_PCT_BOUNDS, True),
-        "sbc_pct_y3":    (*_PCT_BOUNDS, True), "sbc_pct_y4":  (*_PCT_BOUNDS, True),
-        "da_pct":        (*_PCT_BOUNDS, True),
-        "capex_pct":     (*_PCT_BOUNDS, True),
-        # Tax rates
-        "tax_rate_y1":   (*_TAX_BOUNDS, True), "tax_rate_y2": (*_TAX_BOUNDS, True),
-        "tax_rate_y3":   (*_TAX_BOUNDS, True), "tax_rate_y4": (*_TAX_BOUNDS, True),
-        "statutory_rate": (*_TAX_BOUNDS, True),
-        # Working capital (percentages of revenue)
-        "recv_pct":      (0.00, 1.00, True),
-        "pay_pct":       (0.00, 1.00, True),
-        # Valuation
-        "wacc":            (*_WACC_BOUNDS, True),
-        "terminal_growth": (*_TGR_BOUNDS, True),
-        "exit_ebitda_mult": (0.0, 100.0, False),
-        "exit_rev_mult":    (0.0, 50.0, False),
-        # Dollar amounts
-        "nol_balance":     (0.0, 50_000.0, False),
-        "min_cash":        (0.0, 50_000.0, False),
-        "other_income":    (-5_000.0, 5_000.0, False),
-        "shares_diluted":  (1.0, 50_000.0, False),
-        "min_debt":        (0.0, 50_000.0, False),
-        "max_debt":        (0.0, 100_000.0, False),
+    files = {
+        "Income Statement": "model_income_statement.csv",
+        "Balance Sheet": "model_balance_sheet.csv",
+        "Cash Flow": "model_cash_flow.csv",
     }
-    _effective_spec = _apply_scenario(ASSUMPTIONS_SPEC, scenario_overrides)
-    _violations: list[str] = []
-    for _item in _effective_spec:
-        if _item is None or _item[3] is None or _item[1] is None:
-            continue
-        _key, _val = _item[3], _item[1]
-        if _key in _BOUNDS_MAP:
-            _lo, _hi, _is_pct = _BOUNDS_MAP[_key]
-            if not (_lo <= _val <= _hi):
-                if _is_pct:
-                    _violations.append(f"{_key}={_val:.1%} (allowed {_lo:.0%}–{_hi:.0%})")
-                else:
-                    _violations.append(f"{_key}={_val:,.1f} (allowed {_lo:,.0f}–{_hi:,.0f})")
-    if _violations:
-        raise ValueError(
-            f"Scenario '{scenario_name}' has assumption(s) outside valid bounds: "
-            + "; ".join(_violations)
-        )
-
-    required = [
-        DATA_DIR / "model_income_statement.csv",
-        DATA_DIR / "model_balance_sheet.csv",
-        DATA_DIR / "model_cash_flow.csv",
-    ]
-    missing = [str(f) for f in required if not f.exists()]
+    missing = [f for f in files.values() if not (DATA_DIR / f).exists()]
     if missing:
-        logger.error(
-            "Missing model CSV(s):\n%s\n\n"
-            "These CSVs are produced by the transform step.\n"
-            "Run:  python -m src.hood_data_transform",
-            "\n".join(f"  - {f}" for f in missing),
+        raise FileNotFoundError(
+            f"Missing {missing} in {DATA_DIR}. Run: python -m src.hood_data_transform"
         )
-        sys.exit(1)
-
-    df_is = pd.read_csv(DATA_DIR / "model_income_statement.csv", index_col=0)
-    df_bs = pd.read_csv(DATA_DIR / "model_balance_sheet.csv",    index_col=0)
-    df_cf = pd.read_csv(DATA_DIR / "model_cash_flow.csv",        index_col=0)
-
-    _validate_manifest(df_is, df_bs, df_cf)
-    _validate_csv_rows(df_is, df_bs, df_cf)
-    _validate_csv_completeness(df_is, df_bs, df_cf)
-
-    # Verify that we have enough historical quarters to build a credible model.
-    # Forecast column indices are derived directly from CSV column counts; too few
-    # quarters would silently shift all forecast columns left and produce wrong output.
-    _MIN_IS_QUARTERS    = 8   # need at least 8 quarters of IS history
-    _MIN_BS_CF_QUARTERS = 6   # need at least 6 quarters of BS/CF history
-    if len(df_is.columns) < _MIN_IS_QUARTERS:
-        raise ValueError(
-            f"Income Statement has only {len(df_is.columns)} quarter(s) "
-            f"(minimum required: {_MIN_IS_QUARTERS}). Re-run: make extract && make transform"
-        )
-    if len(df_bs.columns) < _MIN_BS_CF_QUARTERS:
-        raise ValueError(
-            f"Balance Sheet has only {len(df_bs.columns)} quarter(s) "
-            f"(minimum required: {_MIN_BS_CF_QUARTERS}). Re-run: make extract && make transform"
-        )
-    if len(df_cf.columns) < _MIN_BS_CF_QUARTERS:
-        raise ValueError(
-            f"Cash Flow has only {len(df_cf.columns)} quarter(s) "
-            f"(minimum required: {_MIN_BS_CF_QUARTERS}). Re-run: make extract && make transform"
-        )
-
-    # Forecast column start indices (1-based, sheet-specific) — derived from
-    # actual CSV column counts so they're always accurate regardless of how many
-    # quarters were extracted.
-    is_fcst_col_start = HIST_COL_START + len(df_is.columns)   # IS: col P (16)
-    bs_fcst_col_start = HIST_COL_START + len(df_bs.columns)   # BS: col M (13)
-    cf_fcst_col_start = HIST_COL_START + len(df_cf.columns)   # CF: col L (12)
-
-    # ---- Historical WC averages for Assumptions annotation ----
-    # Use the last 4 IS quarters that also have corresponding BS data.
-    shared_cols = [c for c in df_is.columns[-4:] if c in df_bs.columns]
-    recv_ratios = [
-        df_bs.loc["Receivables", q] / df_is.loc["Total Revenue", q]
-        for q in shared_cols
-        if "Receivables" in df_bs.index
-        and "Total Revenue" in df_is.index
-        and pd.notna(df_bs.loc["Receivables", q])
-        and pd.notna(df_is.loc["Total Revenue", q])
-        and df_is.loc["Total Revenue", q] != 0
-    ]
-    pay_ratios = [
-        df_bs.loc["Payables", q] / df_is.loc["Total Revenue", q]
-        for q in shared_cols
-        if "Payables" in df_bs.index
-        and "Total Revenue" in df_is.index
-        and pd.notna(df_bs.loc["Payables", q])
-        and pd.notna(df_is.loc["Total Revenue", q])
-        and df_is.loc["Total Revenue", q] != 0
-    ]
-    hist_recv_pct = sum(recv_ratios) / len(recv_ratios) if recv_ratios else None
-    hist_pay_pct  = sum(pay_ratios)  / len(pay_ratios)  if pay_ratios  else None
+    frames = {name: pd.read_csv(DATA_DIR / f, index_col=0) for name, f in files.items()}
+    flags = _load_manifest(frames)
+    _validate_csv(frames)
+    df_is, df_bs, df_cf = frames.values()
+    lay = Layout.from_frames(df_is, df_bs, df_cf)
 
     wb = Workbook()
-
-    # ------------------------------------------------------------------ #
-    # Sheet 1: Assumptions                                                #
-    # ------------------------------------------------------------------ #
     ws_assump = wb.active
     ws_assump.title = "Assumptions"
-    logger.info("  Building Assumptions sheet…")
-    cell_refs, checks_start = build_assumptions(
-        ws_assump, is_fcst_col_start,
-        hist_recv_pct=hist_recv_pct,
-        hist_pay_pct=hist_pay_pct,
-        spec=_apply_scenario(ASSUMPTIONS_SPEC, scenario_overrides),
-    )
+    cell_refs, checks_start = build_assumptions(ws_assump, lay, spec, scenario)
+    build_checks_section(ws_assump, checks_start, lay)
+    build_income_statement(wb.create_sheet("Income Statement"), df_is, cell_refs, lay, flags)
+    build_balance_sheet(wb.create_sheet("Balance Sheet"), df_bs, cell_refs, lay, flags)
+    build_cash_flow(wb.create_sheet("Cash Flow"), df_cf, cell_refs, lay, flags)
+    build_valuation(wb.create_sheet("Valuation"), cell_refs, lay)
+    build_sensitivity(wb.create_sheet("Sensitivity Analysis"), cell_refs, lay)
+    build_model_guide(wb.create_sheet("Model Guide"), cell_refs, lay)
 
-    # ------------------------------------------------------------------ #
-    # Sheet 2: Income Statement                                           #
-    # ------------------------------------------------------------------ #
-    ws_is = wb.create_sheet("Income Statement")
-    logger.info("  Building Income Statement (historical + 4-year forecast)…")
-    build_income_statement(ws_is, df_is, cell_refs, cf_fcst_col_start)
+    for ws in wb.worksheets:  # one page wide, landscape, so it prints and exports cleanly
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.sheet_view.showGridLines = False
 
-    # ------------------------------------------------------------------ #
-    # Sheet 3: Balance Sheet                                              #
-    # ------------------------------------------------------------------ #
-    ws_bs = wb.create_sheet("Balance Sheet")
-    logger.info("  Building Balance Sheet (historical + 4-year forecast)…")
-    build_balance_sheet(ws_bs, df_bs, cell_refs, is_fcst_col_start, cf_fcst_col_start)
-
-    # ------------------------------------------------------------------ #
-    # Sheet 4: Cash Flow                                                  #
-    # ------------------------------------------------------------------ #
-    ws_cf = wb.create_sheet("Cash Flow")
-    logger.info("  Building Cash Flow Statement (historical + 4-year forecast)…")
-    build_cash_flow(ws_cf, df_cf, cell_refs, is_fcst_col_start, bs_fcst_col_start)
-
-    # ------------------------------------------------------------------ #
-    # Sheet 5: Valuation Analysis                                         #
-    # ------------------------------------------------------------------ #
-    ws_val = wb.create_sheet("Valuation")
-    logger.info("  Building Valuation Analysis…")
-    build_valuation(ws_val, cell_refs, is_fcst_col_start, bs_fcst_col_start, cf_fcst_col_start)
-
-    # ------------------------------------------------------------------ #
-    # Sheet 6: Sensitivity Analysis                                       #
-    # ------------------------------------------------------------------ #
-    ws_sens = wb.create_sheet("Sensitivity Analysis")
-    logger.info("  Building Sensitivity Analysis…")
-    build_sensitivity(ws_sens, cell_refs, is_fcst_col_start)
-
-    # ------------------------------------------------------------------ #
-    # Sheet 7: Model Guide                                                #
-    # ------------------------------------------------------------------ #
-    ws_guide = wb.create_sheet("Model Guide")
-    logger.info("  Building Model Guide…")
-    build_model_guide(ws_guide)
-
-    # ------------------------------------------------------------------ #
-    # Model Integrity Checks (appended to Assumptions sheet)             #
-    # ------------------------------------------------------------------ #
-    logger.info("  Adding Model Integrity Checks (Assumptions tab)…")
-    build_checks_section(
-        ws_assump, checks_start,
-        is_fcst_col_start, bs_fcst_col_start, cf_fcst_col_start,
-    )
-
-    suffix = f"_{scenario_name}" if scenario_name != "base" else ""
-    output = OUTPUT_DIR / f"{TICKER}_Financial_Model{suffix}.xlsx"
+    output = workbook_path(scenario)
     wb.save(output)
-    logger.info("\n  Saved → %s", output)
-    logger.info("  Sheets: Assumptions | Income Statement | Balance Sheet | Cash Flow | Valuation | Sensitivity Analysis | Model Guide")
-    logger.info("\nDone.")
+    try:
+        recalculate(output, output)
+        logger.info("  Saved with calculated values: %s", output)
+    except RecalcError as exc:
+        logger.warning(
+            "  Saved without values (%s). Excel will calculate when you open it: %s", exc, output
+        )
+    return output
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    """Command line entry point."""
+    parser = argparse.ArgumentParser(description="Build the HOOD Excel model")
+    parser.add_argument("--scenario", choices=SCENARIOS, default="base")
+    build(parser.parse_args(argv).scenario)
 
 
 if __name__ == "__main__":

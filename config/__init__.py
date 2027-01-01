@@ -1,50 +1,42 @@
 """
-config package — Re-exports public constants from config.config.
-
-Why this exists:
-    Allows other modules to write ``from config import DATA_DIR`` instead
-    of ``from config.config import DATA_DIR``, keeping import statements
-    clean and backward-compatible with the original flat-module layout.
+config package: re-exports the public constants from config.config, so other
+modules can write ``from config import DATA_DIR``.
 """
 
-from config.config import (  # noqa: F401
-    BS_FCST_COL_START,
+from config.config import (
     BS_ROW,
-    CF_FCST_COL_START,
     CF_ROW,
     DATA_DIR,
     EXPECTED_SHEETS,
     FCST_YEARS,
     HIST_COL_START,
-    IS_FCST_COL,
-    IS_FCST_COL_START,
     IS_ROW,
     LABEL_COL,
-    NUM_BS_CF_HIST,
+    LAST_ACTUAL_YEAR,
     NUM_FCST_COLS,
-    NUM_IS_HIST,
     OUTPUT_DIR,
     REPO_ROOT,
+    SAMPLE_DIR,
+    SENS_ROW,
     TICKER,
+    VAL_ROW,
 )
 
 __all__ = [
-    "TICKER",
-    "REPO_ROOT",
-    "DATA_DIR",
-    "OUTPUT_DIR",
-    "EXPECTED_SHEETS",
-    "LABEL_COL",
-    "HIST_COL_START",
-    "NUM_IS_HIST",
-    "NUM_BS_CF_HIST",
-    "NUM_FCST_COLS",
-    "FCST_YEARS",
-    "IS_FCST_COL_START",
-    "BS_FCST_COL_START",
-    "CF_FCST_COL_START",
-    "IS_FCST_COL",
-    "IS_ROW",
     "BS_ROW",
     "CF_ROW",
+    "DATA_DIR",
+    "EXPECTED_SHEETS",
+    "FCST_YEARS",
+    "HIST_COL_START",
+    "IS_ROW",
+    "LABEL_COL",
+    "LAST_ACTUAL_YEAR",
+    "NUM_FCST_COLS",
+    "OUTPUT_DIR",
+    "REPO_ROOT",
+    "SAMPLE_DIR",
+    "SENS_ROW",
+    "TICKER",
+    "VAL_ROW",
 ]

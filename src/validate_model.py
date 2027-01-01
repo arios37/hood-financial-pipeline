@@ -1,684 +1,852 @@
 """
-HOOD Financial Model Validator
-===============================
+Checks a built workbook in four layers.
 
-Module Overview
----------------
-This module validates the integrity of the HOOD financial model across two dimensions:
-  1. File & Manifest integrity: Ensures all required outputs exist and period labels are consistent
-  2. Structural integrity: Verifies Excel sheet structure, row labels, and formula linkages
-  3. Data quality: Cross-checks numerical relationships and bounds across statements
+  FILES      the CSVs, the manifest and the workbook exist and agree on periods
+  DATA       the actuals obey the accounting identities
+  STRUCTURE  every forecast, valuation and table cell holds a formula, labels sit where the
+             layout says, each driver links to its own input, and inputs are within bounds
+  VALUES     the workbook is recalculated with LibreOffice and every number is compared:
+             actuals with the model CSVs, and the forecast, both DCFs, the exit values and
+             every table cell with the same model worked out in Python by src/rebuild.py
+             from the workbook's own yellow cells
 
-Purpose
--------
-The validator is a critical CI/CD step that prevents invalid or corrupted models from being
-deployed. It enforces that:
-  - All CSV extracts and Excel workbook are present
-  - Excel sheets have the correct structure (row labels, formulas, cross-sheet references)
-  - Financial data is internally consistent (FCF formula, NI ties, equity bounds)
-  - Assumptions sheet values are within reasonable bounds
+Editing a yellow cell moves both sides, so an edited workbook still passes. Editing
+anything else does not.
 
-27 Checks Performed
--------------------
-  [FILES  1]  model_income_statement.csv present
-  [FILES  2]  model_balance_sheet.csv present
-  [FILES  3]  model_cash_flow.csv present
-  [FILES  4]  Excel output (HOOD_Financial_Model.xlsx) present
-  [FILES  5]  manifest.json present (written by transform step)
-  [FILES  6]  Manifest IS period labels match CSV (full list, not just count)
-  [FILES  7]  Manifest BS period labels match CSV
-  [FILES  8]  Manifest CF period labels match CSV
-  [FILES  9]  BS periods are a subset of IS periods (cross-statement consistency)
-  [FILES 10]  CF periods are a subset of IS periods (cross-statement consistency)
-  [STRUCT 11] All 7 sheets present in Excel
-  [STRUCT 12] Income Statement row labels correct (rows 8 / 14 / 18)
-  [STRUCT 13] Balance Sheet row labels correct (rows 4 / 8 / 9)
-  [STRUCT 14] Cash Flow row labels correct (rows 7 / 9)
-  [STRUCT 15] IS forecast cells contain Excel formulas (not hardcoded)
-  [STRUCT 16] BS forecast cells contain Excel formulas (not hardcoded)
-  [STRUCT 17] CF forecast cells contain Excel formulas (not hardcoded)
-  [STRUCT 18] Sensitivity data cells contain Excel formulas
-  [STRUCT 19] IS FY2026E revenue formula references Assumptions sheet
-  [STRUCT 20] Valuation sheet contains DCF formulas
-  [STRUCT 21] Assumption values within valid bounds
-  [DATA   22] Period alignment — IS / BS / CF share ≥ 6 common quarters
-  [DATA   23] Total Revenue non-null for all IS periods
-  [DATA   24] Net Income non-null for most recent 4 IS periods
-  [DATA   25] FCF = CFO − Capex for all complete CF periods (±$1M)
-  [DATA   26] Net Income ties between IS and CF for shared periods (±$1M)
-  [DATA   27] Stockholders' Equity positive for all BS periods
+Without LibreOffice the VALUES layer is skipped with a warning. Set REQUIRE_RECALC=1 to
+turn that into a failure, as CI does.
 
-Running the Validator
----------------------
-From the project root directory:
-  python -m src.validate_model
+USAGE
+  python -m src.validate_model                    # base workbook
+  python -m src.validate_model --scenario bull    # bull workbook
+  python -m src.validate_model --file path.xlsx   # any workbook this project built
 
-Exit codes:
-  0 = all 27 checks passed
-  1 = one or more checks failed
+--file also works with an empty data/ folder. It then skips the checks that need the CSVs
+and says so.
+
+Exit code 0 if every check passed, 1 otherwise.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
+import math
 import os
+import re
 import sys
+import tempfile
+from pathlib import Path
+from typing import Callable, Mapping, Optional
 
 import pandas as pd
+import yaml
 from openpyxl import load_workbook
-
-logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Configuration: Paths & Layout Constants
-# ---------------------------------------------------------------------------
-# All paths and layout constants are defined in config.py (single source of truth).
-# This avoids duplication and ensures consistency across the pipeline.
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
 from config import (
-    BS_FCST_COL_START,
     BS_ROW,
-    CF_FCST_COL_START,
     CF_ROW,
     DATA_DIR,
     EXPECTED_SHEETS,
-    IS_FCST_COL,
+    FCST_YEARS,
     IS_ROW,
-    OUTPUT_DIR,
+    REPO_ROOT,
+    SENS_ROW,
     TICKER,
+    VAL_ROW,
 )
+from src import rebuild
+from src.build_excel_model import (
+    ASSUMPTION_BOUNDS,
+    ASSUMPTIONS_SPEC,
+    BASE_QUARTERS,
+    CHECKS_TITLE,
+    OPENING,
+    SCENARIOS,
+    STEP_BOUNDS,
+    assumption_rows,
+    workbook_path,
+)
+from src.recalc import RecalcError, recalc_required, recalculate
 
-EXCEL_PATH = OUTPUT_DIR / f"{TICKER}_Financial_Model.xlsx"
+logger = logging.getLogger(__name__)
 
-# CSV file paths for the three required financial statements
-REQUIRED_CSVS = [
-    DATA_DIR / "model_income_statement.csv",
-    DATA_DIR / "model_balance_sheet.csv",
-    DATA_DIR / "model_cash_flow.csv",
+CSVS = {
+    "IS": (DATA_DIR / "model_income_statement.csv", "Income Statement"),
+    "BS": (DATA_DIR / "model_balance_sheet.csv", "Balance Sheet"),
+    "CF": (DATA_DIR / "model_cash_flow.csv", "Cash Flow"),
+}
+TOLERANCE = 1.0  # $M, for statement ties
+PRICE_TOLERANCE = 0.005  # $ per share
+CELL_TOLERANCE = 1e-4  # for a cell against the same cell worked out in Python
+
+# Labels that must sit on the row the layout gives them.
+EXPECTED_LABELS = {
+    "Income Statement": (
+        IS_ROW,
+        {
+            "Total Revenue": "Total Revenue",
+            "Total Costs": "Total Operating Expenses",
+            "Operating Income": "Operating Income",
+            "Tax Provision": "Tax Expense",
+            "Net Income": "Net Income",
+        },
+    ),
+    "Balance Sheet": (
+        BS_ROW,
+        {
+            "Cash": "Cash & Cash Equivalents",
+            "Net Other Assets": "Net Other Assets",
+            "Securities Loaned": "Securities Loaned (customer collateral)",
+            "Corporate Debt": "Corporate Debt",
+            "Equity": "Stockholders' Equity",
+        },
+    ),
+    "Cash Flow": (
+        CF_ROW,
+        {
+            "CFO": "Cash from Operations",
+            "FCF": "Free Cash Flow",
+            "Bridge Check": "Balance Sheet Cash - Ending Cash",
+        },
+    ),
+    "Valuation": (
+        VAL_ROW,
+        {
+            "EV": "Enterprise Value",
+            "Price": "DCF Value per Share ($)",
+            "TV EBITDA": f"Implied EV / EBITDA at 12/31/{FCST_YEARS[-1][2:6]}",
+            "Exit Price": "Exit Multiple Value per Share ($)",
+            "Exit Growth": f"Implied Perpetual Growth after {FCST_YEARS[-1][2:6]}",
+            "Sum DCF": "DCF, SBC added back (headline)",
+        },
+    ),
+}
+
+# The yellow axis steps of the tables.
+STEP_CELLS = {
+    "wacc_step": ("Valuation", f"B{VAL_ROW['grid_hdr'] - 1}"),
+    "growth_step": ("Valuation", f"C{VAL_ROW['grid_hdr'] - 1}"),
+    "txn_step": ("Sensitivity Analysis", "B3"),
+    "opex_step": ("Sensitivity Analysis", "C3"),
+    "ni_step": ("Sensitivity Analysis", "D3"),
+}
+WACC_CHECK = "WACC is above terminal growth"
+
+# Rows that hold text, a separator or nothing in the forecast columns.
+NOT_A_FORECAST_ROW = {
+    "title",
+    "unit_note",
+    "col_headers",
+    "margin_header",
+    "check_header",
+    "bridge_header",
+    "credit_header",
+    "note",
+    "LTM Revenue",
+}
+
+# (sheet, row label, input key) for each forecast row that one input drives. {y} is the year.
+DRIVERS = [
+    ("Income Statement", "Transaction-based Revenue", "txn_growth_y{y}"),
+    ("Income Statement", "Net Interest Revenue", "ni_growth_y{y}"),
+    ("Income Statement", "Other Revenue", "other_growth_y{y}"),
+    ("Income Statement", "Operating Expenses (ex. SBC)", "opex_pct_y{y}"),
+    ("Income Statement", "Stock-Based Compensation", "sbc_pct_y{y}"),
+    ("Income Statement", "Other Income", "other_income"),
+    ("Income Statement", "Tax Expense", "tax_rate_y{y}"),
+    ("Income Statement", "Diluted Shares (millions)", "shares_diluted"),
+    ("Balance Sheet", "Cash & Cash Equivalents", "min_cash"),
+    ("Balance Sheet", "Receivables from Brokers", "recv_pct"),
+    ("Balance Sheet", "Accounts Payable & Accrued", "pay_pct"),
+    ("Balance Sheet", "Corporate Debt", "min_cash"),
+    ("Cash Flow", "Depreciation & Amortization", "da_pct"),
+    ("Cash Flow", "Capital Expenditures", "capex_pct"),
 ]
 
-# Numerical tolerance ($M) for tie-break checks (FCF formula, NI alignment).
-# Uses $1M to allow for minor rounding differences in Excel vs. pandas calculations.
-TOLERANCE = 1.0  # $M tolerance for numerical tie checks
+# Row label in the workbook -> row name in the model CSV, for the rows that are typed in.
+REPORTED_ROWS = {
+    "Income Statement": {
+        "Transaction-based Revenue": "Transaction-based Revenue",
+        "Net Interest Revenue": "Net Interest Revenue",
+        "Other Revenue": "Other Revenue",
+        "Total Revenue": "Total Revenue",
+        "Total Operating Expenses": "Operating Expenses",
+        "Stock-Based Compensation": "Stock-Based Compensation",
+        "Tax Expense": "Tax Provision",
+        "Net Income": "Net Income",
+        "Diluted Shares (millions)": "Diluted Shares",
+    },
+    "Balance Sheet": {
+        "Cash & Cash Equivalents": "Cash & Cash Equivalents",
+        "Restricted Cash": "Restricted Cash",
+        "Receivables from Brokers": "Receivables",
+        "Accounts Payable & Accrued": "Payables",
+        "Securities Loaned (customer collateral)": "Securities Loaned",
+        "Corporate Debt": "Corporate Debt",
+        "Stockholders' Equity": "Stockholders' Equity",
+    },
+    "Cash Flow": {
+        "Net Income": "Net Income",
+        "Stock-Based Compensation": "Stock-Based Compensation",
+        "Depreciation & Amortization": "Depreciation & Amortization",
+        "Cash from Operations": "Cash from Operations",
+        "Capital Expenditures": "Capital Expenditures",
+        "Free Cash Flow": "Free Cash Flow",
+    },
+}
 
-# ---------------------------------------------------------------------------
-# Helpers: Output Formatting and Results Accumulation
-# ---------------------------------------------------------------------------
+PASS = "\033[32mPASS\033[0m"
+FAIL = "\033[31mFAIL\033[0m"
 
-PASS = "\033[32mPASS\033[0m"  # Green ANSI escape for PASS
-FAIL = "\033[31mFAIL\033[0m"  # Red ANSI escape for FAIL
-
-# Global results accumulator for summary reporting at the end.
-# Each entry is a tuple (passed: bool, name: str, detail: str).
+# (passed, name, detail) for each check of the current run
 results: list[tuple[bool, str, str]] = []
 
 
 def check(passed: bool, name: str, detail: str = "") -> bool:
-    """
-    Log a single validation check result.
-
-    Appends the result to the global results list, prints a formatted message
-    with color-coded PASS/FAIL tags, and optionally includes a detail message
-    for failed checks.
-
-    Args:
-        passed (bool): True if the check passed, False otherwise.
-        name (str): Human-readable name of the check (e.g., "CSV present: model_income_statement.csv").
-        detail (str, optional): Extra context for failed checks (e.g., error message, mismatch details).
-                                Defaults to empty string.
-
-    Returns:
-        bool: The passed status unchanged (useful for chaining or assertion-like patterns).
-    """
-    tag = PASS if passed else FAIL
-    msg = f"  [{tag}] {name}"
-    if detail:
-        msg += f"\n         {detail}"
-    print(msg)
+    """Record and print one result. detail is shown only for a failure."""
+    passed = bool(passed)
+    detail = "" if passed else detail
+    print(f"  [{PASS if passed else FAIL}] {name}" + (f"\n         {detail}" if detail else ""))
     results.append((passed, name, detail))
     return passed
 
 
 # ---------------------------------------------------------------------------
-# FILE Checks (Existence, Manifest, Period Alignment)
+# Lookups by label
 # ---------------------------------------------------------------------------
 
-def check_files() -> None:
-    """
-    Validate file presence and period label consistency.
 
-    Performs 10 checks:
-      1. All required CSV files exist
-      2. Excel workbook exists
-      3. manifest.json exists and is valid JSON
-      4–8. For each statement (IS, BS, CF), verify that period labels in the manifest
-            match the period columns in the actual CSV (full list match, not just count)
-      9–10. Cross-statement consistency: BS and CF periods must be subsets of IS periods.
-            This catches cases where IS was extracted from more comprehensive 10-K filings
-            than BS/CF, or indicates different transform runs were used.
+def row_of(ws, label: str) -> int:
+    """Row whose column A holds this label, ignoring indentation."""
+    for (cell,) in ws.iter_rows(min_col=1, max_col=1):
+        if isinstance(cell.value, str) and cell.value.strip() == label:
+            return cell.row
+    raise KeyError(f"no row labeled '{label}' on {ws.title}")
 
-    A mismatch in period labels typically signals that transform/extract needs to be re-run.
-    """
-    import json
-    logger.info("\n── Files ──────────────────────────────────────────────────────")
 
-    # Check 1–3: Required CSV files present
-    for p in REQUIRED_CSVS:
-        check(p.exists(), f"CSV present: {p.name}")
+def col_of(ws, period: str, header_row: int = 3) -> int:
+    """Column whose header is this period."""
+    for cell in ws[header_row]:
+        if cell.value == period:
+            return cell.column
+    raise KeyError(f"no column '{period}' on {ws.title}")
 
-    # Check 4: Excel output present
-    check(EXCEL_PATH.exists(), f"Excel output present: {EXCEL_PATH.name}")
 
-    # Check 5: Manifest file present
+def number(ws, row: int, col: int) -> float:
+    """A calculated number, or a ValueError naming the cell."""
+    cell = ws.cell(row=row, column=col)
+    if not is_number(cell.value):
+        raise ValueError(f"{ws.title}!{cell.coordinate} is {cell.value!r}, not a number")
+    return float(cell.value)
+
+
+def value(ws, label: str, period: str) -> float:
+    """A calculated number found by row label and period."""
+    return number(ws, row_of(ws, label), col_of(ws, period))
+
+
+def is_number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def is_formula(cell) -> bool:
+    return isinstance(cell.value, str) and cell.value.startswith("=")
+
+
+# ---------------------------------------------------------------------------
+# FILES
+# ---------------------------------------------------------------------------
+
+
+def check_files(path: Path, need_csvs: bool) -> dict[str, pd.DataFrame]:
+    """Files exist and the manifest matches them. Returns the CSVs it could load."""
+    logger.info("\n── Files ──")
+    if not need_csvs and not any(csv.exists() for csv, _ in CSVS.values()):
+        logger.warning(
+            "  SKIPPED: %s has no model CSVs, so the actuals are not compared with their source. "
+            "Run python main.py --sample first to include that.",
+            DATA_DIR,
+        )
+        check(path.exists(), f"Workbook present: {path.name}")
+        return {}
+    frames = {}
+    for key, (csv, _) in CSVS.items():
+        if check(csv.exists(), f"CSV present: {csv.name}"):
+            frames[key] = pd.read_csv(csv, index_col=0)
+    check(path.exists(), f"Workbook present: {path.name}")
+
     manifest_path = DATA_DIR / "manifest.json"
-    check(manifest_path.exists(), "Manifest present: manifest.json",
-          "Run make transform to generate" if not manifest_path.exists() else "")
-
-    # Checks 6–10: If manifest exists, validate period labels for each statement
-    if manifest_path.exists():
-        try:
-            with open(manifest_path) as fh:
-                manifest = json.load(fh)
-            stmts = manifest.get("statements", {})
-
-            # Map statement keys to their CSV paths and readable labels
-            csv_map = {
-                "IS": (DATA_DIR / "model_income_statement.csv", "Income Statement"),
-                "BS": (DATA_DIR / "model_balance_sheet.csv",    "Balance Sheet"),
-                "CF": (DATA_DIR / "model_cash_flow.csv",        "Cash Flow"),
-            }
-
-            # Load periods from CSVs and compare against manifest
-            loaded: dict[str, list] = {}
-            for key, (csv_path, label) in csv_map.items():
-                if csv_path.exists() and key in stmts:
-                    df = pd.read_csv(csv_path, index_col=0)
-                    actual_periods   = list(df.columns)
-                    expected_periods = stmts[key].get("periods", [])
-                    periods_match    = actual_periods == expected_periods
-                    detail = ""
-
-                    # If periods don't match, compute extra and missing for diagnosis
-                    if not periods_match:
-                        extra   = [p for p in actual_periods   if p not in expected_periods]
-                        missing = [p for p in expected_periods if p not in actual_periods]
-                        detail  = (
-                            "re-run make transform"
-                            + (f" | extra in CSV: {extra}"   if extra   else "")
-                            + (f" | missing in CSV: {missing}" if missing else "")
-                        )
-
-                    check(
-                        periods_match,
-                        f"Manifest period labels match CSV: {label}",
-                        detail,
-                    )
-                    loaded[key] = actual_periods
-
-            # Cross-statement subset checks (Checks 9–10):
-            # BS and CF periods must be subsets of IS periods. A mismatch signals that
-            # IS was extracted from more 10-K filings than BS/CF, or different transform runs.
-            if "IS" in loaded and "BS" in loaded:
-                bs_not_in_is = [p for p in loaded["BS"] if p not in loaded["IS"]]
-                check(
-                    not bs_not_in_is,
-                    "BS periods are a subset of IS periods",
-                    f"BS has periods not in IS: {bs_not_in_is} — re-run make transform"
-                    if bs_not_in_is else "",
-                )
-            if "IS" in loaded and "CF" in loaded:
-                cf_not_in_is = [p for p in loaded["CF"] if p not in loaded["IS"]]
-                check(
-                    not cf_not_in_is,
-                    "CF periods are a subset of IS periods",
-                    f"CF has periods not in IS: {cf_not_in_is} — re-run make transform"
-                    if cf_not_in_is else "",
-                )
-        except (OSError, ValueError, KeyError) as e:
-            check(False, "Manifest readable", str(e))
+    if check(manifest_path.exists(), "Manifest present", "Run make transform"):
+        statements = json.loads(manifest_path.read_text()).get("statements", {})
+        for key, df in frames.items():
+            check(
+                list(df.columns) == statements.get(key, {}).get("periods"),
+                f"Manifest periods match the {CSVS[key][1]} CSV",
+                "Re-run make transform",
+            )
+    for key in ("BS", "CF"):
+        if key in frames and "IS" in frames:
+            extra = [p for p in frames[key].columns if p not in frames["IS"].columns]
+            check(
+                not extra,
+                f"{CSVS[key][1]} periods are a subset of the Income Statement's",
+                f"Extra: {extra}",
+            )
+    return frames
 
 
 # ---------------------------------------------------------------------------
-# STRUCTURAL Checks (Excel: Sheet Names, Row Labels, Formulas, Bounds)
+# DATA
 # ---------------------------------------------------------------------------
 
-def check_structure(wb) -> None:
-    """
-    Validate Excel workbook structure, formulas, and bounds.
 
-    Performs 10 checks on the Excel file:
-      11. All 7 expected sheets (IS, BS, CF, Sensitivity, Assumptions, Valuation, Dashboard) present
-      12–14. Row label validation for IS, BS, CF (ensures metrics are in expected rows)
-      15–17. Formula validation: forecast cells (FY2026E–FY2029E) must be formulas, not hardcoded values.
-              Why: Hardcoded values would break the linkage to the Assumptions sheet.
-      18. Sensitivity table (rows 7–11, cols B–F) contains formulas
-      19. IS revenue formula references Assumptions sheet (critical cross-sheet linkage)
-      20. Valuation sheet contains DCF formulas
-      21. Assumption bounds validation: growth rates, tax rates, WACC, terminal growth rate
+def check_data(frames: dict[str, pd.DataFrame]) -> None:
+    """The actuals are complete where they must be and obey the accounting identities."""
+    logger.info("\n── Data ──")
+    if len(frames) < 3:
+        check(False, "CSV data readable", "One or more CSVs are missing")
+        return
+    inc, bal, cash = frames["IS"], frames["BS"], frames["CF"]
 
-    Args:
-        wb: openpyxl Workbook object loaded with data_only=False to read formulas as strings.
-    """
-    logger.info("\n── Structure ──────────────────────────────────────────────────")
+    def gaps(series: pd.Series) -> dict:
+        off = series[series.abs() > TOLERANCE]
+        return off.to_dict()
 
-    # Check 11: All required sheets present
+    shared = [p for p in inc.columns if p in bal.columns and p in cash.columns]
+    check(len(shared) >= 6, "The three statements share at least 6 quarters", f"Shared: {shared}")
+    check(inc.loc["Total Revenue"].notna().all(), "Total Revenue has no blanks")
+    check(inc.loc["Net Income"].notna().all(), "Net Income has no blanks")
+
+    segments = ["Transaction-based Revenue", "Net Interest Revenue", "Other Revenue"]
+    off = gaps((inc.loc[segments].sum(skipna=False) - inc.loc["Total Revenue"]).dropna())
+    check(not off, "Revenue segments add up to Total Revenue (±$1M)", f"Off by: {off}")
+
+    off = gaps(
+        (
+            cash.loc["Cash from Operations"]
+            - cash.loc["Capital Expenditures"]
+            - cash.loc["Free Cash Flow"]
+        ).dropna()
+    )
+    check(not off, "FCF = CFO - Capex in every quarter (±$1M)", f"Off by: {off}")
+
+    off = gaps((inc.loc["Net Income", shared] - cash.loc["Net Income", shared]).dropna())
+    check(
+        not off, "Net Income ties between Income Statement and Cash Flow (±$1M)", f"Off by: {off}"
+    )
+    equity = bal.loc["Stockholders' Equity"].dropna()
+    check(
+        (equity > 0).all(), "Stockholders' Equity is positive", f"{equity[equity <= 0].to_dict()}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# STRUCTURE
+# ---------------------------------------------------------------------------
+
+
+def _valuation_formula_cells() -> list[str]:
+    """Every cell of the Valuation sheet that must be a formula."""
+    R = VAL_ROW
+    blocks = [
+        ("FCF", "PV FCF ex SBC", "BCDE"),
+        ("Sum PV", "TV Revenue", "BC"),
+        ("Exit Metric", "Exit Growth", "BC"),
+        ("Sum DCF", "Sum Revenue", "BCD"),
+    ]
+    cells = [
+        f"{c}{r}" for top, end, cols in blocks for r in range(R[top], R[end] + 1) for c in cols
+    ]
+    return cells + _table_cells(R["grid_hdr"])
+
+
+def _table_cells(axis_row: int) -> list[str]:
+    """Axes and body of a 5x5 table."""
+    body = [f"{c}{r}" for r in range(axis_row + 1, axis_row + 6) for c in "ABCDEF"]
+    return [f"{c}{axis_row}" for c in "BCDEF"] + body
+
+
+def check_structure(wb, flagged: list[tuple[str, str, str]]) -> None:
+    """Formulas, labels, links and input bounds. Reads formulas, not values."""
+    logger.info("\n── Structure ──")
     missing = [s for s in EXPECTED_SHEETS if s not in wb.sheetnames]
-    check(not missing, "All 7 sheets present",
-          f"Missing: {missing}" if missing else "")
-
-    # Reference the main statement sheets (will be None if not found)
-    ws_is = wb["Income Statement"]  if "Income Statement"  in wb.sheetnames else None
-    ws_bs = wb["Balance Sheet"]     if "Balance Sheet"     in wb.sheetnames else None
-    ws_cf = wb["Cash Flow"]         if "Cash Flow"         in wb.sheetnames else None
-    ws_sa = wb["Sensitivity Analysis"] if "Sensitivity Analysis" in wb.sheetnames else None
-
-    # ─────────────────────────────────────────────────────────────────────
-    # Checks 12–14: Row Label Validation
-    # ─────────────────────────────────────────────────────────────────────
-    # Verifies that key financial metrics are located in the expected row positions.
-    # Ensures the Excel structure matches our layout assumptions.
-
-    # Check 12: IS row labels (Total Revenue at 8, Operating Income at 14, Net Income at 18)
-    if ws_is:
-        expected_is = {8: "Total Revenue", 14: "Operating Income", 18: "Net Income"}
-        bad = {r: (v, ws_is.cell(row=r, column=1).value)
-               for r, v in expected_is.items()
-               if ws_is.cell(row=r, column=1).value != v}
-        check(not bad, "Income Statement row labels correct",
-              f"Mismatches: {bad}" if bad else "")
-    else:
-        check(False, "Income Statement row labels correct", "Sheet missing")
-
-    # Check 13: BS row labels (Cash at 4, Total Debt at 8, Equity at 9)
-    if ws_bs:
-        expected_bs = {4: "Cash & Cash Equivalents", 8: "Total Debt", 9: "Stockholders' Equity"}
-        bad = {r: (v, ws_bs.cell(row=r, column=1).value)
-               for r, v in expected_bs.items()
-               if ws_bs.cell(row=r, column=1).value != v}
-        check(not bad, "Balance Sheet row labels correct",
-              f"Mismatches: {bad}" if bad else "")
-    else:
-        check(False, "Balance Sheet row labels correct", "Sheet missing")
-
-    # Check 14: CF row labels (CFO at 7, FCF at 9)
-    if ws_cf:
-        expected_cf = {7: "Cash from Operations", 9: "Free Cash Flow"}
-        bad = {r: (v, ws_cf.cell(row=r, column=1).value)
-               for r, v in expected_cf.items()
-               if ws_cf.cell(row=r, column=1).value != v}
-        check(not bad, "Cash Flow row labels correct",
-              f"Mismatches: {bad}" if bad else "")
-    else:
-        check(False, "Cash Flow row labels correct", "Sheet missing")
-
-    # ─────────────────────────────────────────────────────────────────────
-    # Checks 15–17: Formula Cell Validation for Forecast Data
-    # ─────────────────────────────────────────────────────────────────────
-    # All forecast cells (FY2026E–FY2029E) must contain Excel formulas, not hardcoded values.
-    # Why: Hardcoded numbers break the linkage to the Assumptions sheet and would allow stale
-    #      forecast data to persist even after assumptions are updated.
-    #
-    # To handle new quarters robustly, we detect the first forecast column dynamically by
-    # scanning the header row (row 3) for "FY2026E", rather than relying on config constants
-    # which may lag if new quarters are extracted but config hasn't been updated.
-
-    def _actual_fcst_col(ws, fallback: int, header_row: int = 3) -> int:
-        """
-        Determine the first forecast column index by scanning headers.
-
-        Scans the specified header row for the first cell starting with "FY2026" to identify
-        where forecast data begins. Falls back to a config constant if no header is found,
-        ensuring robustness when new forecast years are added.
-
-        Args:
-            ws: openpyxl Worksheet object
-            fallback (int): 1-based column index fallback (from config) if header not found
-            header_row (int): The row containing period headers (default: 3)
-
-        Returns:
-            int: 1-based column index of the first forecast column
-        """
-        for cell in ws[header_row]:
-            if str(cell.value or "").startswith("FY2026"):
-                return cell.column
-        return fallback   # config constant as last-resort fallback
-
-    def _count_non_formula_fcst_cells(ws, fcst_col_start: int, data_rows: list[int]) -> list[str]:
-        """
-        Find forecast cells that are not formulas.
-
-        Scans the forecast range (4 columns starting at fcst_col_start, for each data row)
-        and collects cell addresses of cells that contain non-formula values or are non-blank.
-
-        Args:
-            ws: openpyxl Worksheet object
-            fcst_col_start (int): 1-based column index of first forecast column
-            data_rows (list[int]): List of 1-based row indices to check
-
-        Returns:
-            list[str]: List of cell coordinate strings with non-formula values (e.g., ["E8=123.45"])
-        """
-        bad: list[str] = []
-        for r in data_rows:
-            for fi in range(4):   # 4 forecast years (FY2026E–FY2029E)
-                c = ws.cell(row=r, column=fcst_col_start + fi)
-                if c.value is None:
-                    continue   # blank cells are fine (e.g., memo/helper rows)
-                # A formula string always starts with "=" in openpyxl (data_only=False)
-                if not (isinstance(c.value, str) and c.value.startswith("=")):
-                    bad.append(f"{c.coordinate}={c.value!r}")
-        return bad
-
-    # Check 15: IS forecast cells contain formulas
-    if ws_is:
-        is_fcst_actual = _actual_fcst_col(ws_is, IS_FCST_COL)
-        is_data_rows = [IS_ROW[k] for k in ("Txn Revenue", "NI Revenue", "Other Revenue",
-                                              "Total Revenue", "Operating Expenses", "SBC",
-                                              "Operating Income", "Tax Provision", "Net Income")]
-        bad_is = _count_non_formula_fcst_cells(ws_is, is_fcst_actual, is_data_rows)
-        check(not bad_is, "IS forecast cells contain Excel formulas",
-              f"{len(bad_is)} non-formula cell(s): {bad_is[:3]}" if bad_is else "")
-    else:
-        check(False, "IS forecast cells contain Excel formulas", "Sheet missing")
-
-    # Check 16: BS forecast cells contain formulas
-    if ws_bs:
-        bs_fcst_actual = _actual_fcst_col(ws_bs, BS_FCST_COL_START)
-        bs_data_rows = [BS_ROW[k] for k in ("Cash", "Restricted Cash", "Receivables",
-                                              "Payables", "Total Debt", "Equity")]
-        bad_bs = _count_non_formula_fcst_cells(ws_bs, bs_fcst_actual, bs_data_rows)
-        check(not bad_bs, "BS forecast cells contain Excel formulas",
-              f"{len(bad_bs)} non-formula cell(s): {bad_bs[:3]}" if bad_bs else "")
-    else:
-        check(False, "BS forecast cells contain Excel formulas", "Sheet missing")
-
-    # Check 17: CF forecast cells contain formulas
-    if ws_cf:
-        cf_fcst_actual = _actual_fcst_col(ws_cf, CF_FCST_COL_START)
-        cf_data_rows = [CF_ROW[k] for k in ("Net Income", "SBC", "DA", "CFO", "Capex", "FCF")]
-        bad_cf = _count_non_formula_fcst_cells(ws_cf, cf_fcst_actual, cf_data_rows)
-        check(not bad_cf, "CF forecast cells contain Excel formulas",
-              f"{len(bad_cf)} non-formula cell(s): {bad_cf[:3]}" if bad_cf else "")
-    else:
-        check(False, "CF forecast cells contain Excel formulas", "Sheet missing")
-
-    # Check 18: Sensitivity table formulas
-    # Sensitivity Analysis sheet, rows 7–11 (5 rows), cols B–F (5 cols) = 25 data cells.
-    # All must be formulas that reference the Assumptions sheet for robust what-if analysis.
-    if ws_sa:
-        sens_cells = [ws_sa.cell(row=r, column=c) for r in range(7, 12) for c in range(2, 7)]
-        all_formulas = all(
-            isinstance(c.value, str) and c.value.startswith("=")
-            for c in sens_cells
-        )
-        sample_b7: str = str(ws_sa.cell(row=7, column=2).value or "")[:40]
-        check(all_formulas, "Sensitivity data cells contain Excel formulas",
-              f"Sample[B7]: {sample_b7!r}" if not all_formulas else "")
-    else:
-        check(False, "Sensitivity data cells contain Excel formulas", "Sheet missing")
-
-    # Check 19: IS FY2026E revenue linkage to Assumptions
-    # Verifies that segment revenue formulas (Txn Revenue, NI Revenue, Other Revenue)
-    # reference the Assumptions sheet. This ensures that changing growth assumptions
-    # in the Assumptions sheet cascades through to forecasts.
-    if ws_is:
-        # Txn Revenue (row 5) is one of three segment revenue cells linked to Assumptions
-        txn_cell = ws_is.cell(row=IS_ROW["Txn Revenue"], column=IS_FCST_COL)
-        formula  = txn_cell.value or ""
-        cross_refs_assumptions = "Assumptions!" in str(formula)
-        check(
-            cross_refs_assumptions,
-            "IS FY2026E revenue formula references Assumptions sheet",
-            f"Formula: {str(formula)[:80]}" if not cross_refs_assumptions else "",
-        )
-    else:
-        check(False, "IS FY2026E revenue formula references Assumptions sheet", "Sheet missing")
-
-    # Check 20: Valuation sheet DCF formulas
-    # The Valuation sheet should contain NPV and implied share price calculations
-    # that reference FCF and WACC from other sheets.
-    ws_val = wb["Valuation"] if "Valuation" in wb.sheetnames else None
-    if ws_val:
-        # Scan rows 3–7 (typical valuation metrics) in col B for formula cells
-        val_cells = [ws_val.cell(row=r, column=2) for r in range(3, 8)]
-        has_formulas = any(
-            isinstance(c.value, str) and c.value.startswith("=") for c in val_cells
-        )
-        check(has_formulas, "Valuation sheet contains DCF formulas",
-              "No formula cells found in rows 3-7 col B" if not has_formulas else "")
-    else:
-        check(False, "Valuation sheet contains DCF formulas", "Sheet missing")
-
-    # ─────────────────────────────────────────────────────────────────────
-    # Check 21: Assumption Bounds Validation
-    # ─────────────────────────────────────────────────────────────────────
-    # Validates that assumption input cells contain values within reasonable ranges.
-    # This catches accidental typos (e.g., 5.0 instead of 0.05 for growth rate) and
-    # impossible values (negative tax rates, WACC above 30%, etc.).
-    #
-    # Input cells contain raw numeric values (not formulas), so reading with data_only=False
-    # is fine (we read the raw input, not computed results).
-    ws_assump = wb["Assumptions"] if "Assumptions" in wb.sheetnames else None
-    if ws_assump:
-        bounds_failures: list[str] = []
-
-        # Growth rates (Txn, NI, Other): -50% to 200%
-        # Negative growth is allowed (recession/decline), but >200% is unrealistic.
-        growth_rows = list(range(5, 9)) + list(range(11, 15)) + list(range(17, 21))
-        for r in growth_rows:
-            v = ws_assump.cell(row=r, column=2).value
-            if isinstance(v, (int, float)) and not (-0.50 <= v <= 2.00):
-                bounds_failures.append(f"B{r}={v:.1%} (growth out of −50% – 200%)")
-
-        # Tax rates: 0% to 50%
-        # 0% allows for loss-carryforward scenarios; 50% is high but plausible for some jurisdictions.
-        for r in range(28, 32):
-            v = ws_assump.cell(row=r, column=2).value
-            if isinstance(v, (int, float)) and not (0.0 <= v <= 0.50):
-                bounds_failures.append(f"B{r}={v:.1%} (tax rate out of 0% – 50%)")
-
-        # WACC (Weighted Average Cost of Capital): 5% to 30%
-        # Typical range for most companies; <5% is unrealistic, >30% suggests high risk.
-        wacc_val = ws_assump.cell(row=50, column=2).value
-        if isinstance(wacc_val, (int, float)) and not (0.05 <= wacc_val <= 0.30):
-            bounds_failures.append(f"B50={wacc_val:.1%} (WACC out of 5% – 30%)")
-
-        # Terminal Growth Rate (TGR): 0% to 10%
-        # Long-term growth cannot exceed GDP growth; 10% is aggressive but possible in emerging markets.
-        tgr_val = ws_assump.cell(row=51, column=2).value
-        if isinstance(tgr_val, (int, float)) and not (0.0 <= tgr_val <= 0.10):
-            bounds_failures.append(f"B51={tgr_val:.1%} (TGR out of 0% – 10%)")
-
-        check(
-            not bounds_failures,
-            "Assumption values within valid bounds",
-            "; ".join(bounds_failures) if bounds_failures else "",
-        )
-    else:
-        check(False, "Assumption values within valid bounds", "Assumptions sheet missing")
-
-
-# ---------------------------------------------------------------------------
-# DATA Checks (Pandas: Numerical Relationships & Quality)
-# ---------------------------------------------------------------------------
-
-def check_data() -> None:
-    """
-    Validate financial data relationships and quality across CSV statements.
-
-    Performs 6 checks on the extracted CSV data:
-      22. Period alignment: IS, BS, CF share at least 6 common quarters (timeline coverage)
-      23. Total Revenue non-null for all IS periods (completeness)
-      24. Net Income non-null for most recent 4 IS periods (recent data quality)
-      25. FCF = CFO − Capex (±$1M) for complete CF periods (formula verification)
-      26. Net Income ties between IS and CF for shared periods (±$1M) (cross-statement reconciliation)
-      27. Stockholders' Equity positive for all BS periods (financial health sanity check)
-
-    Checks 25–26 use a $1M tolerance to allow for minor rounding differences between
-    Excel (which may have display rounding) and pandas (which uses full precision).
-    """
-    logger.info("\n── Data ───────────────────────────────────────────────────────")
-
-    # Load the three financial statements from CSV
-    try:
-        df_is = pd.read_csv(DATA_DIR / "model_income_statement.csv", index_col=0)
-        df_bs = pd.read_csv(DATA_DIR / "model_balance_sheet.csv",    index_col=0)
-        df_cf = pd.read_csv(DATA_DIR / "model_cash_flow.csv",        index_col=0)
-    except FileNotFoundError:
-        check(False, "CSV data readable", "One or more CSVs missing — skipping data checks")
+    if not check(not missing, "All 7 sheets present", f"Missing: {missing}"):
         return
 
-    # Check 22: Period alignment (timeline coverage)
-    # Ensures all three statements cover a common time horizon. At least 6 common periods
-    # (1.5 years of quarterly data) indicates consistent extraction windows.
-    common = set(df_is.columns) & set(df_bs.columns) & set(df_cf.columns)
-    check(len(common) >= 6, "Period alignment (IS / BS / CF share ≥ 6 quarters)",
-          f"Common quarters: {len(common)} — {sorted(common)}")
+    for sheet, (layout, labels) in EXPECTED_LABELS.items():
+        ws = wb[sheet]
+        wrong = {
+            layout[k]: ws.cell(row=layout[k], column=1).value
+            for k, label in labels.items()
+            if str(ws.cell(row=layout[k], column=1).value or "").strip() != label
+        }
+        check(not wrong, f"{sheet} row labels are where the layout says", f"Found instead: {wrong}")
 
-    # Check 23: Total Revenue data completeness
-    # Missing revenue data in any period is a critical gap (no revenue = missing extraction).
-    rev_row = "Total Revenue"
-    if rev_row in df_is.index:
-        nulls = df_is.loc[rev_row].isna().sum()
-        check(nulls == 0, "Total Revenue non-null for all IS periods",
-              f"{nulls} null(s) found" if nulls else "")
-    else:
-        check(False, "Total Revenue non-null for all IS periods", f"Row '{rev_row}' not found in IS CSV")
+    for sheet, layout in (
+        ("Income Statement", IS_ROW),
+        ("Balance Sheet", BS_ROW),
+        ("Cash Flow", CF_ROW),
+    ):
+        ws = wb[sheet]
+        rows = [
+            r for k, r in layout.items() if k not in NOT_A_FORECAST_ROW and not k.startswith("sep")
+        ]
+        bad = [
+            c.coordinate
+            for year in FCST_YEARS
+            for r in rows
+            if not is_formula(c := ws.cell(row=r, column=col_of(ws, year)))
+        ]
+        check(
+            not bad,
+            f"{sheet}: every forecast cell is a formula",
+            f"{len(bad)} blank or typed-in: {bad[:6]}",
+        )
 
-    # Check 24: Net Income quality for recent periods
-    # Net Income is critical for valuation (DCF, P/E). Ensure it's complete for the last
-    # 4 periods (1 year of quarterly data) to enable recent trend analysis and valuation.
-    ni_row = "Net Income"
-    if ni_row in df_is.index:
-        recent = df_is.loc[ni_row].iloc[-4:]
-        nulls = recent.isna().sum()
-        check(nulls == 0, "Net Income non-null for most recent 4 IS periods",
-              f"{nulls} null(s) in {list(recent.index)}" if nulls else "")
-    else:
-        check(False, "Net Income non-null for most recent 4 IS periods", f"Row '{ni_row}' not found in IS CSV")
+    ws = wb["Valuation"]
+    bad = [a for a in _valuation_formula_cells() if not is_formula(ws[a])]
+    check(
+        not bad,
+        "Valuation: the whole DCF, exit and grid block is formulas",
+        f"{len(bad)} blank or typed-in: {bad[:6]}",
+    )
+    ws = wb["Sensitivity Analysis"]
+    revenue = [f"G{SENS_ROW[t] + i}" for t in ("FCF", "Net Income") for i in range(1, 6)]
+    tables = [a for row in SENS_ROW.values() for a in _table_cells(row)]
+    bad = [a for a in tables + revenue if not is_formula(ws[a])]
+    check(
+        not bad,
+        "Sensitivity Analysis: all axes and table cells are formulas",
+        f"{len(bad)} blank or typed-in: {bad[:6]}",
+    )
 
-    # Check 25: Free Cash Flow formula integrity
-    # Validates the fundamental relationship: FCF = CFO − Capex
-    # A violation signals either an extraction error (wrong row mapped) or a calculation error.
-    # $1M tolerance accommodates rounding in Excel vs. pandas.
-    if all(r in df_cf.index for r in ["Free Cash Flow", "Cash from Operations", "Capital Expenditures"]):
-        fcf   = df_cf.loc["Free Cash Flow"]
-        cfo   = df_cf.loc["Cash from Operations"]
-        capex = df_cf.loc["Capital Expenditures"]
-        # Only check periods where all three values are non-null (complete data)
-        complete = fcf.notna() & cfo.notna() & capex.notna()
-        if complete.any():
-            diff = (fcf[complete] - (cfo[complete] - capex[complete])).abs()
-            bad  = diff[diff > TOLERANCE]
-            check(bad.empty, "FCF = CFO − Capex for all complete CF periods (±$1M)",
-                  f"Violations: {bad.to_dict()}" if not bad.empty else "")
-        else:
-            check(False, "FCF = CFO − Capex for all complete CF periods (±$1M)",
-                  "No period with all three values non-null")
-    else:
-        missing = [r for r in ["Free Cash Flow", "Cash from Operations", "Capital Expenditures"]
-                   if r not in df_cf.index]
-        check(False, "FCF = CFO − Capex for all complete CF periods (±$1M)",
-              f"Missing CF rows: {missing}")
+    rows_by_key = assumption_rows()
+    mislinked = []
+    for sheet, label, key in DRIVERS:
+        ws = wb[sheet]
+        for y, year in enumerate(FCST_YEARS, start=1):
+            formula = str(ws.cell(row_of(ws, label), col_of(ws, year)).value)
+            want = rows_by_key[key.format(y=y)]
+            if {int(r) for r in re.findall(r"Assumptions!\$B\$(\d+)", formula)} != {want}:
+                mislinked.append(f"{label} {year} should use Assumptions!B{want}: {formula}")
+    check(not mislinked, "Each forecast driver links to its own input", "; ".join(mislinked[:3]))
 
-    # Check 26: Net Income reconciliation across statements
-    # NI appears in both IS (P&L line item) and CF (adjustment to FCF). They must tie
-    # for any shared period (within $1M for rounding tolerance).
-    # A large discrepancy indicates either a data extraction error or an inconsistent
-    # source (different GAAP treatments, discontinued ops, etc.).
-    if ni_row in df_is.index and ni_row in df_cf.index:
-        shared = sorted(set(df_is.columns) & set(df_cf.columns))
-        is_ni  = df_is.loc[ni_row, shared]
-        cf_ni  = df_cf.loc[ni_row, shared]
-        # Only check periods where both NI values are non-null
-        both   = is_ni.notna() & cf_ni.notna()
-        if both.any():
-            diff = (is_ni[both] - cf_ni[both]).abs()
-            bad  = diff[diff > TOLERANCE]
-            check(bad.empty, "Net Income ties between IS and CF for shared periods (±$1M)",
-                  f"Violations: {bad.to_dict()}" if not bad.empty else "")
-        else:
-            check(False, "Net Income ties between IS and CF for shared periods (±$1M)",
-                  "No shared period with non-null NI in both")
-    else:
-        check(False, "Net Income ties between IS and CF for shared periods (±$1M)",
-              "Net Income row not found in IS or CF CSV")
+    ws = wb["Assumptions"]
+    label_by_key = {item[3]: item[0] for item in ASSUMPTIONS_SPEC if item is not None and item[3]}
+    problems = []
+    for key, row in rows_by_key.items():
+        v, (low, high) = ws.cell(row=row, column=2).value, ASSUMPTION_BOUNDS[key]
+        if ws.cell(row=row, column=1).value != label_by_key[key]:
+            problems.append(f"A{row} should be '{label_by_key[key].strip()}'")
+        elif not is_number(v) or not low <= v <= high:
+            problems.append(f"{key}={v} (allowed {low} to {high})")
+        elif key == "mid_year" and v not in (0, 1):
+            problems.append(f"mid_year={v} (must be 0 or 1)")
+    for sheet, ref in STEP_CELLS.values():
+        v = wb[sheet][ref].value
+        if not is_number(v) or not STEP_BOUNDS[0] <= v <= STEP_BOUNDS[1]:
+            problems.append(f"{sheet}!{ref}={v} (allowed {STEP_BOUNDS[0]} to {STEP_BOUNDS[1]})")
+    check(not problems, "Every input is a number within bounds", "; ".join(problems[:4]))
 
-    # Check 27: Stockholders' Equity sanity
-    # Negative or zero equity signals insolvency or distress, which should be flagged
-    # (though it's valid in some restructuring scenarios, it's unusual and often indicates
-    # an extraction error).
-    eq_row = "Stockholders' Equity"
-    if eq_row in df_bs.index:
-        eq = df_bs.loc[eq_row].dropna()
-        neg = eq[eq <= 0]
-        check(neg.empty, "Stockholders' Equity positive for all BS periods",
-              f"Non-positive: {neg.to_dict()}" if not neg.empty else "")
-    else:
-        check(False, "Stockholders' Equity positive for all BS periods",
-              f"Row '{eq_row}' not found in BS CSV")
+    wacc, growth = (
+        ws.cell(row=rows_by_key[k], column=2).value for k in ("wacc", "terminal_growth")
+    )
+    if is_number(wacc) and is_number(growth):
+        check(
+            round(wacc - growth, 6) > 0,
+            WACC_CHECK,
+            f"WACC is {wacc:.1%} and growth is {growth:.1%}. The DCF has no answer and shows n/a.",
+        )
+
+    unmarked = []
+    for sheet, line, period in flagged:
+        ws = wb[sheet]
+        if ws.cell(row_of(ws, line), col_of(ws, period)).comment is None:
+            unmarked.append(f"{line} {period}")
+    check(
+        not unmarked,
+        "Estimated and carried-forward cells are marked in the workbook",
+        f"Not marked: {unmarked}",
+    )
 
 
 # ---------------------------------------------------------------------------
-# Main Entry Point
+# VALUES
 # ---------------------------------------------------------------------------
 
-def main() -> None:
-    """
-    Run all 27 validation checks and report results.
 
-    Orchestrates the validation pipeline:
-      1. Initialize logging and clear the global results accumulator (for re-entrancy)
-      2. Run file checks (10 checks)
-      3. Run structural checks if Excel is present (10 checks)
-      4. Run data checks (6 checks)
-      5. Print summary report with PASS/FAIL breakdown
-      6. Exit with code 0 if all checks passed, 1 if any failed
+def check_values(wb, frames: dict[str, pd.DataFrame]) -> None:
+    """Checks on calculated numbers. wb is a recalculated workbook read with data_only.
 
-    Exit codes are used in CI/CD pipelines to block deployments on validation failure.
+    frames holds the model CSVs, or nothing if there are none to compare with.
     """
-    # Clear results in case main() is called multiple times (e.g., in tests)
+    logger.info("\n── Recalculated values ──")
+    errors = [
+        f"{ws.title}!{c.coordinate}={c.value}"
+        for ws in wb.worksheets
+        for row in ws.iter_rows()
+        for c in row
+        if c.data_type == "e" or (isinstance(c.value, str) and c.value.startswith(("#", "Err:")))
+    ]
+    check(not errors, "No error cells", f"{len(errors)} found: {errors[:5]}")
+
+    tests: list[tuple[str, Callable[..., list[str]]]] = []
+    if len(frames) == len(CSVS):
+        tests.append(
+            ("Every actual matches the model CSVs", lambda book: _actuals(book, frames)),
+        )
+    for name, test in (
+        *tests,
+        ("Every forecast cell matches an independent rebuild", _forecast),
+        ("Every Valuation number matches an independent rebuild", _valuation),
+        ("Every sensitivity cell matches a full rerun of the model", _sensitivity),
+        ("FY actuals and headline results are linked correctly", _links),
+        ("Balance sheet balances in every forecast year (±$1M)", _balance_sheet),
+        ("Balance Sheet cash = Cash Flow ending cash (±$1M)", _cash_tie),
+        ("Equity grows by net income + SBC (±$1M)", _equity_roll),
+        ("Headline DCF = center of the WACC x growth grid", _grid_center),
+        (
+            "Sensitivity centers = FCF, net income and revenue on the statements",
+            _sensitivity_centers,
+        ),
+        ("Historical quarters add up to the reported full years (±$1M)", _annual_ties),
+        ("Every check on the Assumptions sheet passes", _sheet_checks),
+    ):
+        try:
+            problems = test(wb)
+        except (KeyError, ValueError, ZeroDivisionError) as exc:
+            problems = [str(exc)]
+        check(not problems, name, "; ".join(problems[:4]))
+
+
+def _model_inputs(wb) -> tuple[dict[str, float], list[pd.DataFrame]]:
+    """What the rebuild starts from: the yellow cells, and the typed-in actuals as frames."""
+    a = {k: number(wb["Assumptions"], r, 2) for k, r in assumption_rows().items()}
+    frames = []
+    for sheet, rows in REPORTED_ROWS.items():
+        ws = wb[sheet]
+        quarters = [c for c in ws[3] if str(c.value).startswith("Q")]
+        table = {
+            q.value: [ws.cell(row_of(ws, label), q.column).value for label in rows]
+            for q in quarters
+        }
+        df = pd.DataFrame(table, index=list(rows.values()))
+        frames.append(df.apply(pd.to_numeric, errors="coerce"))
+    return a, frames
+
+
+def _steps(wb, *names: str) -> dict[str, float]:
+    out = {}
+    for name in names:
+        sheet, ref = STEP_CELLS[name]
+        out[name] = number(wb[sheet], wb[sheet][ref].row, wb[sheet][ref].column)
+    return out
+
+
+def _differs(found: object, expected: Optional[float]) -> bool:
+    """Compare a calculated cell with its rebuilt value. None stands for n/a."""
+    if expected is None:
+        return found != "n/a"
+    if not isinstance(found, (int, float)) or isinstance(found, bool):
+        return True
+    return not math.isclose(found, expected, rel_tol=1e-9, abs_tol=CELL_TOLERANCE)
+
+
+def _compare_statements(wb, expected: rebuild.StatementCells, forecast: bool) -> list[str]:
+    """Every cell under the forecast headers, or under the quarters, against the rebuild.
+
+    Goes through the workbook's cells, so a number where there should be none is found too.
+    A NaN in expected means the source has a gap there and nothing can be compared.
+    """
+    out, seen = [], set()
+    for sheet in REPORTED_ROWS:
+        ws = wb[sheet]
+        labels = {r: str(ws.cell(r, 1).value or "").strip() for r in range(4, ws.max_row + 1)}
+        for header in ws[3]:
+            period = str(header.value)
+            if header.column == 1 or (period in FCST_YEARS) != forecast:
+                continue
+            for row, label in labels.items():
+                found, key = ws.cell(row, header.column).value, (sheet, label, period)
+                if key in expected:
+                    seen.add(key)
+                    want = expected[key]
+                    if not math.isnan(want) and _differs(found, want):
+                        out.append(f"{sheet} {label} {period} is {found}, should be {want:,.4f}")
+                elif is_number(found):
+                    out.append(f"{sheet} row {row} {period} is {found}, should be blank")
+    return out + [f"{' '.join(key)} is missing" for key in expected.keys() - seen]
+
+
+def _compare_sheet(ws, expected: rebuild.SheetCells) -> list[str]:
+    """Every number on a sheet against the rebuild, by address."""
+    out = [
+        f"{ws.title}!{ref} is {ws[ref].value}, should be {'n/a' if v is None else f'{v:,.4f}'}"
+        for (_, ref), v in expected.items()
+        if _differs(ws[ref].value, v)
+    ]
+    return out + [
+        f"{ws.title}!{c.coordinate} is {c.value}, should be blank"
+        for row in ws.iter_rows()
+        for c in row
+        if is_number(c.value) and (ws.title, c.coordinate) not in expected
+    ]
+
+
+def _actuals(wb, frames: dict[str, pd.DataFrame]) -> list[str]:
+    expected = rebuild.actual_cells(frames["IS"], frames["BS"], frames["CF"])
+    return _compare_statements(wb, expected, forecast=False)
+
+
+def _forecast(wb) -> list[str]:
+    a, (inc, bal, _) = _model_inputs(wb)
+    start = rebuild.Start.from_frames(inc, bal)
+    expected = rebuild.forecast_cells(a, start, rebuild.forecast(a, start))
+    return _compare_statements(wb, expected, forecast=True)
+
+
+def _valuation(wb) -> list[str]:
+    a, (inc, bal, _) = _model_inputs(wb)
+    start = rebuild.Start.from_frames(inc, bal)
+    steps = _steps(wb, "wacc_step", "growth_step")
+    expected = rebuild.valuation_cells(a, start, rebuild.forecast(a, start), **steps)
+    return _compare_sheet(wb["Valuation"], expected)
+
+
+def _sensitivity(wb) -> list[str]:
+    a, (inc, bal, _) = _model_inputs(wb)
+    start = rebuild.Start.from_frames(inc, bal)
+    steps = _steps(wb, "txn_step", "opex_step", "ni_step")
+    return _compare_sheet(wb["Sensitivity Analysis"], rebuild.sensitivity_cells(a, start, **steps))
+
+
+def _links(wb) -> list[str]:
+    """The actuals column on the Assumptions sheet, and the results on the Model Guide."""
+    a, (inc, bal, cash) = _model_inputs(wb)
+    ratios: Mapping[str, float] = rebuild.last_year_ratios(inc, bal, cash)
+    ws, out = wb["Assumptions"], []
+    for key, row in assumption_rows().items():
+        found = ws.cell(row, 3).value
+        if key in ratios and _differs(found, ratios[key]):
+            out.append(f"Assumptions!C{row} is {found}, should be {ratios[key]:,.4f}")
+        elif key not in ratios and found is not None:
+            out.append(f"Assumptions!C{row} is {found}, should be blank")
+
+    start = rebuild.Start.from_frames(inc, bal)
+    years = rebuild.forecast(a, start)
+    last = {"rev": inc.loc["Total Revenue", BASE_QUARTERS].sum()}
+    last["oi"] = last["rev"] - inc.loc["Operating Expenses", BASE_QUARTERS].sum()
+    last["ni"] = inc.loc["Net Income", BASE_QUARTERS].sum()
+    last["fcf"] = cash.loc["Free Cash Flow", BASE_QUARTERS].sum()
+    guide, val = wb["Model Guide"], wb["Valuation"]
+    for label, attr in (
+        ("Total Revenue", "rev"),
+        ("Operating Income", "oi"),
+        ("Net Income", "ni"),
+        ("Free Cash Flow *", "fcf"),
+    ):
+        row = row_of(guide, label)
+        for col, want in enumerate([last[attr], *(getattr(y, attr) for y in years)], start=2):
+            if _differs(guide.cell(row, col).value, want):
+                out.append(f"Model Guide {label}: {guide.cell(row, col).value}, not {want:,.1f}")
+    first = row_of(guide, "DCF, SBC added back (headline)")
+    for i, key in enumerate(("Sum DCF", "Sum DCF ex SBC", "Sum EBITDA", "Sum Revenue")):
+        if guide.cell(first + i, 2).value != val[f"B{VAL_ROW[key]}"].value:
+            out.append(f"Model Guide row {first + i} differs from Valuation!B{VAL_ROW[key]}")
+    return out
+
+
+def _balance_sheet(wb) -> list[str]:
+    ws, out = wb["Balance Sheet"], []
+    for year in FCST_YEARS:
+        gap = sum(
+            value(ws, a, year)
+            for a in (
+                "Cash & Cash Equivalents",
+                "Restricted Cash",
+                "Receivables from Brokers",
+                "Net Other Assets",
+            )
+        )
+        gap -= sum(
+            value(ws, x, year)
+            for x in (
+                "Accounts Payable & Accrued",
+                "Securities Loaned (customer collateral)",
+                "Corporate Debt",
+                "Stockholders' Equity",
+            )
+        )
+        if abs(gap) > TOLERANCE:
+            out.append(f"{year} is off by {gap:,.1f}")
+    return out
+
+
+def _cash_tie(wb) -> list[str]:
+    bs, cf, out = wb["Balance Sheet"], wb["Cash Flow"], []
+    for prev, year in zip([OPENING, *FCST_YEARS], FCST_YEARS):
+        ending = (
+            value(bs, "Cash & Cash Equivalents", prev)
+            + value(cf, "Free Cash Flow", year)
+            + value(bs, "Corporate Debt", year)
+            - value(bs, "Corporate Debt", prev)
+        )
+        for found in (
+            value(bs, "Cash & Cash Equivalents", year),
+            value(cf, "Ending Cash (beginning + FCF + borrowing)", year),
+        ):
+            if abs(found - ending) > TOLERANCE:
+                out.append(f"{year}: {found:,.1f} vs {ending:,.1f}")
+    return out
+
+
+def _equity_roll(wb) -> list[str]:
+    bs, inc, out = wb["Balance Sheet"], wb["Income Statement"], []
+    for prev, year in zip([OPENING, *FCST_YEARS], FCST_YEARS):
+        gap = (
+            value(bs, "Stockholders' Equity", year)
+            - value(bs, "Stockholders' Equity", prev)
+            - value(inc, "Net Income", year)
+            - value(inc, "Stock-Based Compensation", year)
+        )
+        if abs(gap) > TOLERANCE:
+            out.append(f"{year} is off by {gap:,.1f}")
+    return out
+
+
+def _grid_center(wb) -> list[str]:
+    ws = wb["Valuation"]
+    headline = ws.cell(row_of(ws, "DCF Value per Share ($)"), 2).value
+    center = ws.cell(VAL_ROW["grid_hdr"] + 3, 4).value
+    if headline == center == "n/a":
+        return []
+    if is_number(headline) and is_number(center) and abs(headline - center) <= PRICE_TOLERANCE:
+        return []
+    return [f"headline {headline}, center {center}"]
+
+
+def _sensitivity_centers(wb) -> list[str]:
+    ws, year = wb["Sensitivity Analysis"], FCST_YEARS[0]
+    targets = {
+        "FCF": value(wb["Cash Flow"], "Free Cash Flow", year),
+        "Net Income": value(wb["Income Statement"], "Net Income", year),
+        "Total Revenue": value(wb["Income Statement"], "Total Revenue", year),
+    }
+    centers = {k: number(ws, row + 3, 4) for k, row in SENS_ROW.items()}
+    return [
+        f"{k}: table {centers[k]:,.1f}, statement {v:,.1f}"
+        for k, v in targets.items()
+        if abs(centers[k] - v) > 0.01
+    ]
+
+
+def _annual_ties(wb) -> list[str]:
+    reported = yaml.safe_load((REPO_ROOT / "config" / "reported_annual.yaml").read_text())
+    out, compared = [], 0
+    for year, lines in reported.items():
+        quarters = [f"Q{q} {year}" for q in (1, 2, 3, 4)]
+        for line, expected in lines.items():
+            ws = wb["Income Statement"]
+            if line in (
+                "Depreciation & Amortization",
+                "Cash from Operations",
+                "Capital Expenditures",
+            ):
+                ws = wb["Cash Flow"]
+            headers = [c.value for c in ws[3]]
+            if not all(q in headers for q in quarters):
+                continue
+            total = sum(value(ws, line, q) for q in quarters)
+            compared += 1
+            if abs(total - expected) > TOLERANCE:
+                out.append(f"{line} {year}: quarters add to {total:,.1f}, reported {expected:,}")
+    return out or ([] if compared else [f"No full year to compare, need {BASE_QUARTERS}"])
+
+
+def _sheet_checks(wb) -> list[str]:
+    ws = wb["Assumptions"]
+    row = row_of(ws, CHECKS_TITLE) + 2
+    out, count = [], 0
+    while ws.cell(row=row, column=1).value:
+        count += 1
+        if abs(number(ws, row, 2)) >= 0.01 or ws.cell(row=row, column=3).value != "PASS":
+            out.append(f"{ws.cell(row=row, column=1).value}: {ws.cell(row=row, column=2).value}")
+        row += 1
+    return out or ([] if count == 7 else [f"expected 7 checks, found {count}"])
+
+
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
+
+
+def validate(path: Path, need_csvs: bool = True) -> bool:
+    """Run every check on a workbook. Returns True if all of them passed.
+
+    need_csvs=False is for a workbook on its own: if data/ has no model CSVs, the checks
+    that need them are skipped with a message.
+    """
     results.clear()
+    logger.info("%s Model Validator: %s", TICKER, path.name)
 
-    logger.info("%s Model Validator", TICKER)
-    logger.info("=" * 44)
-
-    # Run file checks (manifest, CSV presence, period alignment)
-    check_files()
-
-    # Run structural checks (sheet names, row labels, formulas, bounds)
-    # Skip if Excel workbook is missing, to avoid cascading failures.
-    if EXCEL_PATH.exists():
-        wb = load_workbook(EXCEL_PATH, data_only=False)
-        check_structure(wb)
+    frames = check_files(path, need_csvs)
+    if need_csvs or frames:
+        check_data(frames)
+    if path.exists():
+        flagged = []
+        manifest = DATA_DIR / "manifest.json"
+        if manifest.exists():
+            display = {
+                "Receivables": "Receivables from Brokers",
+                "Payables": "Accounts Payable & Accrued",
+                "Securities Loaned": "Securities Loaned (customer collateral)",
+            }
+            for key, entry in json.loads(manifest.read_text()).get("statements", {}).items():
+                flagged += [
+                    (CSVS[key][1], display.get(c["line"], c["line"]), c["period"])
+                    for c in entry.get("filled_cells", [])
+                ]
+        wb = load_workbook(path)
+        check_structure(wb, flagged)
         wb.close()
-    else:
-        logger.info("\n── Structure ──────────────────────────────────────────────────")
-        logger.info("  (skipped — Excel output not found)")
 
-    # Run data checks (numerical relationships, quality)
-    check_data()
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                calculated = load_workbook(recalculate(path, Path(tmp) / path.name), data_only=True)
+            except RecalcError as exc:
+                if recalc_required():
+                    check(False, "Workbook recalculates in LibreOffice", str(exc))
+                else:
+                    logger.warning(
+                        "\n── Recalculated values ──\n  SKIPPED: %s. The numbers were not checked.",
+                        exc,
+                    )
+            else:
+                check_values(calculated, frames)
+                calculated.close()
 
-    # ─────────────────────────────────────────────────────────────────────
-    # Summary Report
-    # ─────────────────────────────────────────────────────────────────────
-    passed = sum(1 for ok, _, _ in results if ok)
-    total  = len(results)
-    failed = total - passed
+    failed = [(name, detail) for ok, name, detail in results if not ok]
+    print(
+        f"\n  {len(results) - len(failed)}/{len(results)} checks passed"
+        + (f", {len(failed)} FAILED" if failed else "")
+    )
+    for name, detail in failed:
+        print(f"    ✗ {name}" + (f": {detail}" if detail else ""))
+    return not failed
 
-    print(f"\n{'=' * 44}")
-    print(f"  {passed}/{total} checks passed", end="")
-    if failed:
-        print(f"  |  {failed} FAILED")
-        # List all failed checks with their detail messages for diagnosis
-        for ok, name, detail in results:
-            if not ok:
-                print(f"    ✗ {name}" + (f": {detail}" if detail else ""))
-    else:
-        print("  — all clear.")
 
-    sys.exit(0 if failed == 0 else 1)
+def main(argv: Optional[list[str]] = None) -> None:
+    """Command line entry point. Exits 1 if any check failed."""
+    parser = argparse.ArgumentParser(description="Validate a HOOD model workbook")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--scenario", choices=SCENARIOS, default="base")
+    target.add_argument("--file", type=Path, help="path to a workbook")
+    args = parser.parse_args(argv)
+    path = args.file or workbook_path(args.scenario)
+    sys.exit(0 if validate(path, need_csvs=args.file is None) else 1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,45 @@
+# Reported full-year figures, $ in millions. The validator adds up the quarters in the
+# workbook and compares them with these. Nothing here feeds the model.
+#
+# Sources (Robinhood investor relations, earnings releases):
+#   2025 and 2024: https://investors.robinhood.com/news-releases/news-release-details/robinhood-reports-fourth-quarter-and-full-year-2025-results
+#   2023: https://investors.robinhood.com/news-releases/news-release-details/robinhood-reports-fourth-quarter-and-full-year-2023-results
+
+2023:
+  Transaction-based Revenue: 785
+  Net Interest Revenue: 929
+  Other Revenue: 151
+  Total Revenue: 1865
+  Total Operating Expenses: 2401
+  Stock-Based Compensation: 871
+  Other Income: 3
+  Tax Expense: 8
+  Net Income: -541
+
+2024:
+  Transaction-based Revenue: 1647
+  Net Interest Revenue: 1109
+  Other Revenue: 195
+  Total Revenue: 2951
+  Total Operating Expenses: 1897
+  Stock-Based Compensation: 304
+  Other Income: 10
+  Tax Expense: -347
+  Net Income: 1411
+  Depreciation & Amortization: 77
+  Cash from Operations: -157
+  Capital Expenditures: 13
+
+2025:
+  Transaction-based Revenue: 2628
+  Net Interest Revenue: 1514
+  Other Revenue: 331
+  Total Revenue: 4473
+  Total Operating Expenses: 2379
+  Stock-Based Compensation: 305
+  Other Income: 14
+  Tax Expense: 225
+  Net Income: 1883
+  Depreciation & Amortization: 86
+  Cash from Operations: 1638
+  Capital Expenditures: 15

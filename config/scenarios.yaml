@@ -1,7 +1,10 @@
-# HOOD Financial Model — Named Scenario Overrides
-# Each scenario specifies only the assumption keys that differ from defaults.
-# Keys match the fourth element of each ASSUMPTIONS_SPEC tuple.
-# Run: python src/hood_model/build_excel_model.py --scenario bull
+# HOOD Financial Model: named scenario overrides
+#
+# Each scenario lists only what differs from the base case in ASSUMPTIONS_SPEC
+# (src/build_excel_model.py). Keys match the last element of each entry there.
+# An unknown key or a value out of bounds stops the build.
+#
+# Run: python main.py --sample --scenario bull
 
 bull:
   txn_growth_y1: 0.40
@@ -13,11 +16,15 @@ bull:
   ni_growth_y3:  0.15
   ni_growth_y4:  0.10
   other_growth_y1: 0.30
-  opex_pct: 0.38
+  # 4 points better than base every year
+  opex_pct_y1: 0.38
+  opex_pct_y2: 0.36
+  opex_pct_y3: 0.34
+  opex_pct_y4: 0.33
   wacc: 0.10
   terminal_growth: 0.035
 
-base: {}  # all defaults — no overrides
+base: {}  # all defaults, no overrides
 
 bear:
   txn_growth_y1: 0.10
@@ -32,6 +39,10 @@ bear:
   other_growth_y2: 0.05
   other_growth_y3: 0.03
   other_growth_y4: 0.02
-  opex_pct: 0.48
+  # 6 points worse than base every year
+  opex_pct_y1: 0.48
+  opex_pct_y2: 0.46
+  opex_pct_y3: 0.44
+  opex_pct_y4: 0.43
   wacc: 0.14
   terminal_growth: 0.02
