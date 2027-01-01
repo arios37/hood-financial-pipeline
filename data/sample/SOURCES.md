@@ -22,7 +22,7 @@ A blank cell means I did not find a reported number.
 | Total Revenue | SEC XBRL |
 | Operating Expenses | SEC XBRL. This is total operating expenses, including brokerage and transaction costs and SBC |
 | Stock-Based Compensation | SEC XBRL. Q1 2023 includes $485M for the cancelled 2021 Founders Award |
-| Tax Provision | Releases. 2022: [A] [B]. 2023: [B] [C] [E]. 2024: [D] [E] [G]. 2025: [D] [F] [G]. Positive is an expense |
+| Tax Provision | Releases. 2022: [A] [B]. 2023: [B] [C] [E]. 2024: [D] [E] [F]. 2025: [D] [F] [G]. Positive is an expense |
 | Net Income | SEC XBRL |
 | Diluted Shares | Same releases as Tax Provision. Three-month weighted average. Q4 2025 is 917,718,432 |
 
