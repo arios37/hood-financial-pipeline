@@ -31,7 +31,7 @@ CORE PIPELINE STEPS
    - Handles YTD→quarterly conversion (common in 10-Q filings)
    - Derives Q4 from 10-K annual less (Q1+Q2+Q3)
    - Extracts revenue segments from XLSX note schedules
-   - Creates debt proxy from broker-dealer specific tags
+   - Keeps securities loaned and corporate debt as separate rows
    - Outputs wide-format CSV (one row per line item, columns per quarter)
 
 OUTPUTS (in current working directory / data/)
@@ -41,7 +41,7 @@ Statement-parsed CSVs (one accession per row):
   - {TICKER}_stmt_CF_{N}Q.csv   (Cash Flow)
 CompanyFacts CSVs (wide format, one line per row, cols per quarter):
   - {TICKER}_companyfacts_IS_{N}Q.csv   (Income Statement with Q4 derived)
-  - {TICKER}_companyfacts_BS_{N}Q.csv   (Balance Sheet with debt proxy)
+  - {TICKER}_companyfacts_BS_{N}Q.csv   (Balance Sheet, 10-Q and 10-K dates)
   - {TICKER}_companyfacts_CF_{N}Q.csv   (Cash Flow with CFO/Capex converted to Q)
   - {TICKER}_companyfacts_tag_report.csv (XBRL tag resolution audit trail)
 
@@ -51,7 +51,7 @@ Income Statement:
   - Operating expenses, Stock-based compensation, Net income
 Balance Sheet:
   - Cash & equivalents, Restricted cash, Receivables, Payables
-  - Debt (from CompanyFacts proxy), Total Equity
+  - Securities loaned, Corporate debt, Total Equity
   - Assets under custody (often not in statements; may be blank)
 Cash Flow:
   - Net income, Stock-based compensation (YTD→Q converted)
@@ -72,9 +72,7 @@ NOTES
   core financial statements. The script may produce None/NaN for this item.
 - "Other revenue" regex is deliberately generic (r"\bother\b"); tighten to the
   exact statement label if it captures unwanted other income/OCI items.
-- CompanyFacts debt proxy is HOOD-specific (ConvertibleDebtNoncurrent,
-  SecuritiesBorrowedLiability, and other broker-dealer liability tags).
-  Adapt for other tickers.
+- Securities loaned (customer collateral) and corporate debt are separate rows.
 """
 
 from __future__ import annotations
@@ -798,118 +796,19 @@ def get_companyfacts(cik10: str) -> dict:
     return get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json")
 
 
-def search_tags(companyfacts: dict, pattern: str, taxonomy: str = "us-gaap") -> List[str]:
-    """Search CompanyFacts for XBRL tags matching a regex pattern.
-
-    Useful for discovering available concepts when exact tag name is unknown.
-
-    Args
-    ----
-    companyfacts : dict
-        CompanyFacts JSON from get_companyfacts().
-    pattern : str
-        Regex pattern to match against tag names.
-    taxonomy : str
-        Namespace ("us-gaap" or "ifrs-full").
-
-    Returns
-    -------
-    List[str]
-        Sorted list of matching tag names.
-
-    Example::
-
-        tags = search_tags(facts, r"Debt|Borrowing")
-        # → ['ConvertibleDebtNoncurrent', 'LongTermDebt', ...]
-    """
-    rx = re.compile(pattern, re.IGNORECASE)
-    facts = companyfacts.get("facts", {}).get(taxonomy, {})
-    return sorted([tag for tag in facts.keys() if rx.search(tag)])
-
-
-def extract_quarterly_fact(
-    companyfacts: dict,
-    tag: str,
-    taxonomy: str = "us-gaap",
-    unit: str = "USD",
-    forms: Optional[List[str]] = None,
-) -> pd.DataFrame:
-    """Extract a time series of quarterly values for a single XBRL concept.
-
-    Filters to quarterly filings only (fp in {Q1, Q2, Q3, Q4}) and deduplicates
-    by period end date (keeping most recent filing).
-
-    Args
-    ----
-    companyfacts : dict
-        Full JSON dict returned by the SEC CompanyFacts API.
-    tag : str
-        XBRL concept name (e.g., "Revenues", "NetIncomeLoss").
-    taxonomy : str
-        Fact namespace ("us-gaap" by default).
-    unit : str
-        Unit key (e.g., "USD" for dollars).
-    forms : Optional[List[str]]
-        Filing types to include (defaults to ["10-Q", "10-K"]).
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: [quarter_end, tag] sorted by quarter_end descending.
-        One row per period end date (de-duplicated, keeping latest filed).
-
-    Raises
-    ------
-    KeyError
-        If tag or unit not found in CompanyFacts.
-
-    Notes
-    -----
-    The fp (form period) field distinguishes quarterly (fp=Q1/Q2/Q3/Q4) from
-    annual (fp=FY) facts. This function filters to quarterly only.
-    """
-    if forms is None:
-        forms = ["10-Q", "10-K"]
-
-    facts = companyfacts.get("facts", {}).get(taxonomy, {})
-    if tag not in facts:
-        raise KeyError(f"Tag not found: {taxonomy}:{tag}")
-
-    units = facts[tag].get("units", {})
-    if unit not in units:
-        raise KeyError(f"Unit '{unit}' not found for {taxonomy}:{tag}. Units: {list(units.keys())}")
-
-    df = pd.DataFrame(units[unit]).copy()
-    if "form" in df.columns:
-        df = df[df["form"].isin(forms)].copy()
-    if "fp" in df.columns:
-        df = df[df["fp"].astype(str).str.contains("Q", na=False)].copy()
-
-    df["end"] = pd.to_datetime(df["end"], errors="coerce")
-    if "filed" in df.columns:
-        df["filed"] = pd.to_datetime(df["filed"], errors="coerce")
-
-    df = df.dropna(subset=["end"])
-    sort_cols = ["end"] + (["filed"] if "filed" in df.columns else [])
-    df = df.sort_values(sort_cols)
-    df = df.drop_duplicates(subset=["end"], keep="last")
-
-    df = df.rename(columns={"end": "quarter_end", "val": tag})
-    df = df.sort_values("quarter_end", ascending=False).reset_index(drop=True)
-    return df[["quarter_end", tag]]
-
 def extract_fact_all(
     companyfacts: dict,
     tag: str,
     taxonomy: str = "us-gaap",
     unit: str = "USD",
     forms: Optional[List[str]] = None,
+    ytd_only: bool = False,
 ) -> pd.DataFrame:
-    """Extract all observations for a tag keyed by end date (no fp filtering).
+    """Extract one value per period end for a tag, from both 10-Q and 10-K filings.
 
-    Unlike extract_quarterly_fact, this returns both quarterly (fp=Q1/Q2/Q3)
-    and annual (fp=FY) records. Important for balance sheet tags and cash flow
-    items which often appear as YTD in 10-Q.
+    The fp field is not used as a filter: it describes the filing, not the fact.
+    A December balance sheet only appears in a 10-K (fp=FY) until the next 10-Q
+    repeats it as a comparative, so filtering on fp=Q* drops the latest year end.
 
     Args
     ----
@@ -923,6 +822,10 @@ def extract_fact_all(
         Unit key ("USD").
     forms : Optional[List[str]]
         Filing types (defaults to ["10-Q", "10-K"]).
+    ytd_only : bool
+        For duration facts: keep only facts that start on January 1 of the year
+        they end in. Use this before ytd_to_quarterly, so that a 3-month fact
+        sharing an end date with the year-to-date fact cannot replace it.
 
     Returns
     -------
@@ -933,13 +836,10 @@ def extract_fact_all(
     if forms is None:
         forms = ["10-Q", "10-K"]
 
-    facts = companyfacts.get("facts", {}).get(taxonomy, {})
-    if tag not in facts:
-        return pd.DataFrame(columns=["end", tag])
-
-    units = facts[tag].get("units", {})
+    empty = pd.DataFrame({"end": pd.to_datetime([]), tag: []})
+    units = companyfacts.get("facts", {}).get(taxonomy, {}).get(tag, {}).get("units", {})
     if unit not in units:
-        return pd.DataFrame(columns=["end", tag])
+        return empty
 
     df = pd.DataFrame(units[unit]).copy()
     if "form" in df.columns:
@@ -949,6 +849,12 @@ def extract_fact_all(
     if "filed" in df.columns:
         df["filed"] = pd.to_datetime(df["filed"], errors="coerce")
     df = df.dropna(subset=["end"])
+
+    if ytd_only:
+        if "start" not in df.columns:
+            return empty
+        start = pd.to_datetime(df["start"], errors="coerce")
+        df = df[(start.dt.month == 1) & (start.dt.day == 1) & (start.dt.year == df["end"].dt.year)]
 
     sort_cols = ["end"] + (["filed"] if "filed" in df.columns else [])
     df = df.sort_values(sort_cols).drop_duplicates(subset=["end"], keep="last")
@@ -962,6 +868,7 @@ def coalesce_tags_by_end(
     tags: List[str],
     taxonomy: str = "us-gaap",
     unit: str = "USD",
+    ytd_only: bool = False,
 ) -> pd.DataFrame:
     """Build a series by end date where value = first non-null across candidate tags.
 
@@ -979,6 +886,8 @@ def coalesce_tags_by_end(
         Fact namespace.
     unit : str
         Unit key.
+    ytd_only : bool
+        Passed through to extract_fact_all.
 
     Returns
     -------
@@ -994,7 +903,8 @@ def coalesce_tags_by_end(
     """
     merged = None
     for tag in tags:
-        s = extract_fact_all(companyfacts, tag, taxonomy=taxonomy, unit=unit)
+        s = extract_fact_all(companyfacts, tag, taxonomy=taxonomy, unit=unit,
+                             ytd_only=ytd_only)
         merged = s if merged is None else merged.merge(s, on="end", how="outer")
 
     if merged is None or merged.empty:
@@ -1006,75 +916,44 @@ def coalesce_tags_by_end(
     return merged[["end", "value"]]
 
 
-def ytd_to_quarterly(
-    df: pd.DataFrame,
-    col: str,
-    fiscal_year_end_month: int = 12,
-) -> pd.DataFrame:
-    """Convert a YTD (year-to-date) series to quarterly increments by differencing.
+def ytd_to_quarterly(df: pd.DataFrame, col: str) -> pd.DataFrame:
+    """Convert a year-to-date series to quarterly increments by differencing.
 
-    HOOD's XBRL filings report many cash flow and expense items on a YTD basis
-    in 10-Q: Q1 holds 1-month YTD, Q2 holds 2-month YTD, Q3 holds 3-month YTD.
-    This function recovers the true quarterly increment by differencing within
-    each fiscal year, avoiding spurious large differences at year boundaries.
+    HOOD reports cash flow items year to date: the Q2 filing holds 6 months, Q3
+    holds 9 and the 10-K holds 12. Each quarter is this YTD value less the YTD
+    value three months earlier. Q1 is taken as is.
+
+    If the prior quarter is missing the result is left blank. Differencing across
+    a gap would put two or three quarters of cash flow into one.
 
     Args
     ----
     df : pd.DataFrame
-        Must contain an ``end`` column (period end date) and ``col`` (YTD value).
+        Must contain an ``end`` column (period end date) and ``col`` (YTD value),
+        one row per period end. Calendar fiscal year (Dec 31) is assumed.
     col : str
         Column name of the YTD series to convert.
-    fiscal_year_end_month : int
-        Calendar month (1–12) on which the fiscal year ends. Default is 12
-        (December), which is correct for HOOD (Dec 31 year-end). For a June
-        fiscal year pass 6; the function shifts dates so that period-end dates
-        within the same fiscal year receive the same fiscal-year label.
 
     Returns
     -------
     pd.DataFrame
-        Copy of input df with ``col`` converted to quarterly increments.
-
-    Notes
-    -----
-    HOOD uses a calendar fiscal year (Dec 31 year-end) so the default of 12 is
-    appropriate. This parameter exists to make the function reusable for other
-    companies. A mismatch between the actual fiscal year and this parameter
-    will cause incorrect YTD differencing (values from two fiscal years will be
-    grouped together and produce a spurious large Q1 value).
+        Copy of input df, sorted by end, with ``col`` as quarterly increments.
     """
-    if not 1 <= fiscal_year_end_month <= 12:
-        raise ValueError(
-            f"fiscal_year_end_month must be between 1 and 12, got {fiscal_year_end_month!r}"
-        )
-
     out = df.copy()
     out["end"] = pd.to_datetime(out["end"], errors="coerce")
     out[col] = pd.to_numeric(out[col], errors="coerce")
     out = out.dropna(subset=["end"]).sort_values("end").reset_index(drop=True)
 
-    # Shift period-end dates forward so that the fiscal year boundary aligns
-    # with a calendar year boundary. For Dec FY (month=12) shift=0 months
-    # (no-op). For Jun FY (month=6) shift=6 months: a period ending 2024-06-30
-    # becomes 2024-12-30, staying in calendar year 2024, while 2024-09-30
-    # becomes 2025-03-30, landing in calendar year 2025 (= FY2025 which ends
-    # 2025-06-30).
-    shift_months = 12 - fiscal_year_end_month
-    if shift_months == 0:
-        out["_fy"] = out["end"].dt.year
-    else:
-        out["_fy"] = (out["end"] + pd.DateOffset(months=shift_months)).dt.year
-
-    def _diff_group(g: pd.DataFrame) -> pd.DataFrame:
-        """Difference within fiscal year; first Q = Q1 YTD (no diff)."""
-        g = g.sort_values("end").copy()
-        first_val = g[col].iloc[0]  # Q1 YTD == Q1 actual; capture before diff() overwrites it
-        g[col] = g[col].diff()
-        g.iloc[0, g.columns.get_loc(col)] = first_val
-        return g
-
-    out = out.groupby("_fy", group_keys=False).apply(_diff_group, include_groups=False)
-    out = out.drop(columns=["_fy"], errors="ignore")  # pandas 2.2+: include_groups=False already removes it
+    ytd = {(e.year, e.month): v for e, v in zip(out["end"], out[col])}
+    quarterly = []
+    for (year, month), value in ytd.items():
+        if month == 3:
+            quarterly.append(value)
+        elif month in (6, 9, 12):
+            quarterly.append(value - ytd.get((year, month - 3), float("nan")))
+        else:
+            quarterly.append(float("nan"))
+    out[col] = quarterly
     return out
 
 
@@ -1418,116 +1297,20 @@ def wide_from_series(df: pd.DataFrame, line_item: str, date_col: str, value_col:
     return wide.reset_index(drop=True)
 
 
-def sum_quarterly_facts(
-    companyfacts: dict,
-    tags: List[str],
-    taxonomy: str = "us-gaap",
-    unit: str = "USD",
-    quarters: int = 10,
-) -> pd.DataFrame:
-    """Sum quarterly facts across multiple candidate tags.
-
-    Merges data from multiple tags at each quarter end, then sums their values.
-    Used for income statement items where a concept may have multiple XBRL tags.
-
-    Args
-    ----
-    companyfacts : dict
-        CompanyFacts JSON.
-    tags : List[str]
-        XBRL concept names to sum (e.g., ["Revenues", "RevenueFromContractWithCustomer"]).
-    taxonomy : str
-        Fact namespace ("us-gaap").
-    unit : str
-        Unit key ("USD").
-    quarters : int
-        Number of quarters to include.
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: [quarter_end, SUM] where SUM is the sum of all tags at that date.
-    """
-    merged: pd.DataFrame | None = None
-    for tag in tags:
-        df = extract_quarterly_fact(companyfacts, tag, taxonomy=taxonomy, unit=unit).head(quarters)
-        merged = df if merged is None else merged.merge(df, on="quarter_end", how="outer")
-    if merged is None:
-        return pd.DataFrame(columns=["quarter_end", "SUM"])
-    merged = merged.sort_values("quarter_end", ascending=False).head(quarters)
-    vals = merged[tags].apply(pd.to_numeric, errors="coerce")
-    merged["SUM"] = vals.sum(axis=1, min_count=1)
-    return merged[["quarter_end", "SUM"]]
-
-
-def sum_balance_sheet_facts(
-    companyfacts: dict,
-    tags: List[str],
-    taxonomy: str = "us-gaap",
-    unit: str = "USD",
-    quarters: int = 10,
-) -> pd.DataFrame:
-    """Sum point-in-time (balance sheet) facts across candidate tags.
-
-    Uses extract_fact_all (no fp filter) so BS tags with fp=FY or fp=Q* are both captured.
-    Unlike sum_quarterly_facts, this does NOT filter on fp, which is required for
-    broker-dealer liability tags that may be filed under various fp labels.
-
-    Args
-    ----
-    companyfacts : dict
-        CompanyFacts JSON.
-    tags : List[str]
-        XBRL balance sheet concept names.
-    taxonomy : str
-        Fact namespace ("us-gaap").
-    unit : str
-        Unit key ("USD").
-    quarters : int
-        Number of periods to include.
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: [quarter_end, SUM] (note: column name is "quarter_end" for consistency).
-    """
-    merged = None
-    found_tags: List[str] = []
-    for tag in tags:
-        df = extract_fact_all(companyfacts, tag, taxonomy=taxonomy, unit=unit)
-        if df.empty:
-            continue
-        found_tags.append(tag)
-        merged = df if merged is None else merged.merge(df, on="end", how="outer")
-
-    if merged is None or merged.empty:
-        return pd.DataFrame(columns=["quarter_end", "SUM"])
-
-    merged = merged.sort_values("end", ascending=False).head(quarters)
-    tag_cols = [t for t in found_tags if t in merged.columns]
-    if not tag_cols:
-        return pd.DataFrame(columns=["quarter_end", "SUM"])
-
-    vals = merged[tag_cols].apply(pd.to_numeric, errors="coerce")
-    merged["SUM"] = vals.sum(axis=1, min_count=1)
-    return merged[["end", "SUM"]].rename(columns={"end": "quarter_end"})
-
-
 def derive_q4_from_annual(
     companyfacts: dict,
     tag: str,
     taxonomy: str = "us-gaap",
     unit: str = "USD",
 ) -> pd.DataFrame:
-    """For true-quarterly XBRL tags, derive Q4 = FY_annual (10-K) − (Q1 + Q2 + Q3).
+    """Quarterly income-statement series, with Q4 = full year less Q1 + Q2 + Q3.
 
-    XBRL filers tag each income-statement period as its actual 3-month value under
-    fp=Q1/Q2/Q3, and report the full fiscal year under fp=FY in the 10-K. There is
-    no separate fp=Q4 record. Subtracting the three interim quarters from the annual
-    produces the Q4 incremental period.
+    Periods are classified by their length, not by the fp label. A Q3 10-Q holds
+    both the 3-month and the 9-month figure, with the same end date and the same
+    fp=Q3, so fp cannot tell them apart.
 
-    This is critical for income statement items (Revenue, OpEx, Net Income) because
-    filings often do not contain the most recent quarter (Q4) until the 10-K is filed.
+    Q4 is derived only when the March, June and September quarters of that year
+    are all present. Otherwise it is left out.
 
     Args
     ----
@@ -1543,69 +1326,41 @@ def derive_q4_from_annual(
     Returns
     -------
     pd.DataFrame
-        Columns: [end, tag] including Q4 entries at Dec 31 dates.
-        Sorted by end date.
-
-    Notes
-    -----
-    If the fp (fiscal period) column is missing or the tag is not found,
-    falls back to extract_fact_all (no Q4 derivation).
+        Columns: [end, tag], one row per quarter, sorted by end date.
     """
-    facts_data = companyfacts.get("facts", {}).get(taxonomy, {})
-    if tag not in facts_data:
-        return pd.DataFrame(columns=["end", tag])
+    empty = pd.DataFrame({"end": pd.to_datetime([]), tag: []})
+    records = (companyfacts.get("facts", {}).get(taxonomy, {})
+               .get(tag, {}).get("units", {}).get(unit, []))
+    raw = pd.DataFrame(records)
+    if raw.empty or "start" not in raw.columns:
+        return empty
 
-    units_data = facts_data[tag].get("units", {})
-    if unit not in units_data:
-        return pd.DataFrame(columns=["end", tag])
-
-    raw = pd.DataFrame(units_data[unit]).copy()
     if "form" in raw.columns:
         raw = raw[raw["form"].isin(["10-Q", "10-K"])].copy()
-
     raw["end"] = pd.to_datetime(raw["end"], errors="coerce")
+    raw["start"] = pd.to_datetime(raw["start"], errors="coerce")
     if "filed" in raw.columns:
         raw["filed"] = pd.to_datetime(raw["filed"], errors="coerce")
-    raw = raw.dropna(subset=["end"])
-
-    if "fp" not in raw.columns:
-        # Cannot distinguish quarterly vs annual; fall back to simple all-record extraction
-        return extract_fact_all(companyfacts, tag, taxonomy=taxonomy, unit=unit)
-
-    sort_cols = ["end"] + (["filed"] if "filed" in raw.columns else [])
-    raw = raw.sort_values(sort_cols).drop_duplicates(subset=["end", "fp"], keep="last")
+        raw = raw.sort_values(["end", "filed"])
+    raw = raw.dropna(subset=["start", "end"])
     raw["val"] = pd.to_numeric(raw["val"], errors="coerce")
+    days = (raw["end"] - raw["start"]).dt.days + 1
 
-    # True 3-month quarterly records (fp in {Q1, Q2, Q3})
-    q_mask = raw["fp"].astype(str).str.match(r"^Q\d$", na=False)
-    q_recs = raw[q_mask].drop_duplicates(subset=["end"], keep="last").copy()
+    # Latest filing wins, so restated comparatives replace the original figure.
+    quarters = raw[days.between(80, 100)].drop_duplicates(subset=["end"], keep="last")
+    annual = raw[days.between(350, 380)].drop_duplicates(subset=["end"], keep="last")
 
-    # Full-year records (fp == FY, sourced from 10-K)
-    fy_recs = raw[raw["fp"].astype(str) == "FY"].drop_duplicates(subset=["end"], keep="last").copy()
+    by_quarter = {(e.year, e.month): (e, v) for e, v in zip(quarters["end"], quarters["val"])}
+    for end, full_year in zip(annual["end"], annual["val"]):
+        if (end.year, 12) in by_quarter:
+            continue
+        interim = [by_quarter.get((end.year, m)) for m in (3, 6, 9)]
+        known = [q[1] for q in interim if q is not None]
+        if len(known) == 3:
+            by_quarter[(end.year, 12)] = (end, full_year - sum(known))
 
-    # Derive Q4 for each fiscal year where all three interim quarters are available
-    q4_rows: List[dict] = []
-    for _, fy_row in fy_recs.iterrows():
-        fy_end = fy_row["end"]
-        fy_val = fy_row["val"]
-        year   = fy_end.year
-        q_year = q_recs[q_recs["end"].dt.year == year]
-        if len(q_year) == 3:
-            q4_val = fy_val - q_year["val"].sum()
-            q4_rows.append({"end": pd.Timestamp(year=year, month=12, day=31), tag: q4_val})
-
-    # Combine true-quarterly records with derived Q4 values
-    q_long = q_recs[["end", "val"]].rename(columns={"val": tag})
-    if q4_rows:
-        q4_df = pd.DataFrame(q4_rows)
-        q_long = pd.concat([q_long, q4_df], ignore_index=True)
-
-    return (
-        q_long
-        .drop_duplicates(subset=["end"], keep="last")
-        .sort_values("end")
-        .reset_index(drop=True)
-    )
+    rows = [by_quarter[k] for k in sorted(by_quarter)]
+    return pd.DataFrame(rows, columns=["end", tag]) if rows else empty
 
 
 @dataclass
@@ -1675,9 +1430,10 @@ def build_companyfacts_statement(
     specs: List[LineSpec],
     quarters: int = 10,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Build a wide-format financial statement from CompanyFacts using LineSpec list.
+    """Build a wide-format balance sheet from CompanyFacts using a LineSpec list.
 
-    For each LineSpec, resolves the XBRL tag and extracts quarterly time series.
+    For each LineSpec, resolves the XBRL tag and takes the balance at each period
+    end from 10-Q and 10-K filings alike, so year-end balances are included.
     Returns both the wide-format statement (one row per line item) and an audit
     report showing which tags were resolved and any extraction errors.
 
@@ -1713,14 +1469,11 @@ def build_companyfacts_statement(
         )
 
         if not tag:
-            s = pd.DataFrame({"quarter_end": [], spec.line_name: []})
+            s = pd.DataFrame({"quarter_end": pd.to_datetime([]), spec.line_name: []})
         else:
-            try:
-                s_raw = extract_quarterly_fact(companyfacts, tag, taxonomy=spec.taxonomy, unit=spec.unit).head(quarters)
-                s = s_raw.rename(columns={tag: spec.line_name})
-            except (KeyError, IndexError) as e:
-                report_rows[-1]["Reason"] = f"{reason}|extract_fail:{type(e).__name__}"
-                s = pd.DataFrame({"quarter_end": [], spec.line_name: []})
+            s = extract_fact_all(
+                companyfacts, tag, taxonomy=spec.taxonomy, unit=spec.unit
+            ).rename(columns={"end": "quarter_end", tag: spec.line_name})
 
         merged = s if merged is None else merged.merge(s, on="quarter_end", how="outer")
 
@@ -1935,26 +1688,31 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     logger.debug("report_dates_10q: %s", sorted(report_dates_10q))
     drop_year_end_if_no_report_dates = (len(report_dates_10q) == 0)
 
-    # --------------- Pre-compute corrected SBC ---------------
-    # ShareBasedCompensation is YTD-cumulative in HOOD's XBRL: the Q3 fp tag holds the
-    # 9-month total, not the 3-month amount. Route through extract_fact_all (which
-    # includes 10-K records) + ytd_to_quarterly to recover true quarterly values and
-    # derive Q4 as FY_total − Q3_YTD.
-    _sbc_long = extract_fact_all(facts, "ShareBasedCompensation", taxonomy="us-gaap", unit="USD")
-    _sbc_long = _sbc_long.rename(columns={"ShareBasedCompensation": "_SBC_YTD"})
-    sbc_q = ytd_to_quarterly(_sbc_long, "_SBC_YTD").rename(
-        columns={"_SBC_YTD": "Stock-Based Compensation"}
-    )
+    # --------------- SBC and D&A (year to date -> quarterly) ---------------
+    # SBC and D&A come from the cash flow statement, which is year to date. Take the
+    # YTD facts from 10-Q and 10-K and difference them into quarters.
+    def _ytd_quarters(tag: str, label: str) -> pd.DataFrame:
+        long = extract_fact_all(facts, tag, ytd_only=True)
+        return ytd_to_quarterly(long, tag).rename(columns={tag: label})
+
+    sbc_q = _ytd_quarters("ShareBasedCompensation", "Stock-Based Compensation")
+    da_tag = next((t for t in ("DepreciationDepletionAndAmortization",
+                               "DepreciationAndAmortization",
+                               "DepreciationAmortizationAndAccretionNet")
+                   if _tag_exists(facts, t, "us-gaap")), None)
+    da_q = _ytd_quarters(da_tag, "Depreciation & Amortization") if da_tag else None
+    if da_q is None:
+        logger.warning("[COMPANYFACTS] No D&A tag found. The D&A row will be missing.")
 
     # --------------- IS: Extract each item with Q4 support ---------------
-    # Revenue, OpEx, and Net Income are true-quarterly in HOOD's XBRL (fp=Q1/Q2/Q3
-    # carries the 3-month figure). Q4 is derived as FY_annual (10-K) − (Q1+Q2+Q3).
+    # Revenue, OpEx, tax and net income carry 3-month facts in each 10-Q.
+    # Q4 is the 10-K full year less Q1 + Q2 + Q3.
     def _resolve_is_tag(candidates: List[str]) -> Optional[str]:
         return next((t for t in candidates if _tag_exists(facts, t, "us-gaap")), None)
 
     def _derive_or_empty(tag: Optional[str], label: str) -> pd.DataFrame:
         if not tag:
-            return pd.DataFrame(columns=["end", label])
+            return pd.DataFrame({"end": pd.to_datetime([]), label: []})
         return derive_q4_from_annual(
             facts, tag, taxonomy="us-gaap", unit="USD"
         ).rename(columns={tag: label})
@@ -1962,16 +1720,21 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     rev_tag  = _resolve_is_tag(["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"])
     opex_tag = _resolve_is_tag(["OperatingExpenses"])
     ni_tag   = _resolve_is_tag(["NetIncomeLoss"])
-    cogs_tag = _resolve_is_tag(["CostOfRevenue", "CostOfGoodsAndServicesSold"])
     tax_tag  = _resolve_is_tag(["IncomeTaxExpenseBenefit"])
 
     rev_long  = _derive_or_empty(rev_tag,  "Total Revenue")
     opex_long = _derive_or_empty(opex_tag, "Operating Expenses")
     ni_long   = _derive_or_empty(ni_tag,   "Net Income")
-    cogs_long = _derive_or_empty(cogs_tag, "Cost of Revenue")
     tax_long  = _derive_or_empty(tax_tag,  "Tax Provision")
+    # Share counts are 3-month averages. Q4 cannot be derived by subtraction, and the
+    # 10-K does not report it, so Q4 stays blank on a live run.
+    _shares_tag = "WeightedAverageNumberOfDilutedSharesOutstanding"
+    shares_long = derive_q4_from_annual(facts, _shares_tag, unit="shares").rename(
+        columns={_shares_tag: "Diluted Shares"}
+    )
+    shares_long = shares_long[pd.to_datetime(shares_long["end"]).dt.month != 12]
 
-    _is_parts = [df for df in [rev_long, cogs_long, opex_long, sbc_q, tax_long, ni_long] if not df.empty]
+    _is_parts = [df for df in [rev_long, opex_long, sbc_q, tax_long, ni_long, shares_long] if not df.empty]
     _is_merged = _is_parts[0].copy() if _is_parts else pd.DataFrame(columns=["end"])
     for _part in _is_parts[1:]:
         _is_merged = _is_merged.merge(_part, on="end", how="outer")
@@ -1987,40 +1750,6 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
 
     _is_merged = _is_merged.head(quarters + 4)   # +4 to accommodate added Q4 rows
 
-    # --------------- D&A Extraction + Calibration ---------------
-    # Extract D&A as a CF line item (add-back in indirect method CFO).
-    # Also compute historical D&A/Revenue ratio for calibration logging.
-    _da_tags = search_tags(facts, r"DepreciationAndAmortization")
-    da_series_for_cf: Optional[pd.DataFrame] = None
-    if _da_tags and not rev_long.empty:
-        _da_tag = _da_tags[0]
-        try:
-            _da_long = extract_fact_all(facts, _da_tag, taxonomy="us-gaap", unit="USD")
-            if not _da_long.empty:
-                _rev_renamed = rev_long.rename(columns={"Total Revenue": "_rev"})
-                _da_merged = _da_long.merge(_rev_renamed, on="end", how="inner")
-                _da_merged[_da_tag] = pd.to_numeric(_da_merged[_da_tag], errors="coerce")
-                _da_merged["_rev"]  = pd.to_numeric(_da_merged["_rev"],  errors="coerce")
-                _ratios = (_da_merged[_da_tag] / _da_merged["_rev"]).dropna()
-                if not _ratios.empty:
-                    logger.info(
-                        "[D&A CALIBRATION] Tag '%s' found — historical avg D&A / Revenue = %.1f%%. "
-                        "Compare against the da_pct assumption (default 3%%).",
-                        _da_tag, _ratios.mean() * 100,
-                    )
-                # Build a quarterly D&A series for CF output
-                da_series_for_cf = _da_long.rename(columns={_da_tag: "Depreciation & Amortization"})
-                da_series_for_cf["Depreciation & Amortization"] = pd.to_numeric(
-                    da_series_for_cf["Depreciation & Amortization"], errors="coerce"
-                )
-        except Exception as _e:
-            logger.debug("  [D&A] Could not extract D&A for calibration: %s", _e)
-    else:
-        logger.warning(
-            "[D&A CALIBRATION] No DepreciationAndAmortization XBRL tag found. "
-            "Using da_pct assumption (default 3%%). Verify against 10-Q disclosures."
-        )
-
     if not _is_merged.empty:
         _is_wide = _is_merged.set_index("end").T
         _is_wide.columns = [d.date().isoformat() for d in _is_wide.columns]
@@ -2032,8 +1761,6 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     is_rep = pd.DataFrame([
         {"Statement Line": "Total Revenue",           "Resolved Tag": rev_tag  or "",
          "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
-        {"Statement Line": "Cost of Revenue",         "Resolved Tag": cogs_tag or "",
-         "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
         {"Statement Line": "Operating Expenses",      "Resolved Tag": opex_tag or "",
          "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
         {"Statement Line": "Stock-Based Compensation","Resolved Tag": "ShareBasedCompensation",
@@ -2042,6 +1769,8 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
          "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
         {"Statement Line": "Net Income",              "Resolved Tag": ni_tag   or "",
          "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
+        {"Statement Line": "Diluted Shares",          "Resolved Tag": _shares_tag,
+         "Reason": "preferred, no Q4",               "Taxonomy": "us-gaap", "Unit": "shares"},
     ])
 
     # --------------- Revenue Segments from XLSX Note ---------------
@@ -2077,6 +1806,8 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
         LineSpec("Restricted Cash", ["RestrictedCashCurrent", "RestrictedCash", "RestrictedCashNoncurrent"], regex_fallback=r"RestrictedCash"),
         LineSpec("Receivables", ["ReceivablesFromBrokersDealersAndClearingOrganizations", "ReceivablesCurrent", "ReceivablesNetCurrent"], regex_fallback=r"Receiv"),
         LineSpec("Payables", ["AccountsPayableAndAccruedLiabilitiesCurrent", "AccountsPayableCurrent"], regex_fallback=r"Payable|Accrued"),
+        # Customer collateral owed back when loaned stock is returned. Not corporate debt.
+        LineSpec("Securities Loaned", ["SecuritiesLoaned"]),
         LineSpec("Total Equity", ["StockholdersEquity"], regex_fallback=r"StockholdersEquity"),
     ]
 
@@ -2097,8 +1828,7 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     cfo_long = coalesce_tags_by_end(
         facts,
         tags=["NetCashProvidedByUsedInOperatingActivities"],
-        taxonomy="us-gaap",
-        unit="USD",
+        ytd_only=True,
     ).rename(columns={"value": "CFO_YTD"})
     cfo_long = cfo_long.sort_values("end").reset_index(drop=True)
     cfo_q = ytd_to_quarterly(cfo_long, "CFO_YTD").rename(columns={"CFO_YTD": "Cash From Operations (CFO)"})
@@ -2112,8 +1842,7 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     capex_long = coalesce_tags_by_end(
         facts,
         tags=capex_tags,
-        taxonomy="us-gaap",
-        unit="USD",
+        ytd_only=True,
     ).rename(columns={"value": "Capex_YTD"})
     capex_long = capex_long.sort_values("end").reset_index(drop=True)
     capex_q = ytd_to_quarterly(capex_long, "Capex_YTD").rename(columns={"Capex_YTD": "Capex (Productive Assets)"})
@@ -2130,8 +1859,8 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
         .sort_values("end")
     )
     # Merge D&A if extracted
-    if da_series_for_cf is not None and not da_series_for_cf.empty:
-        cf_long = cf_long.merge(da_series_for_cf[["end", "Depreciation & Amortization"]], on="end", how="outer").sort_values("end")
+    if da_q is not None:
+        cf_long = cf_long.merge(da_q, on="end", how="outer").sort_values("end")
 
     # Keep 10-Q report dates AND Dec 31 year-end dates (Q4 derived from 10-K annual data).
     if report_dates_10q:
@@ -2171,8 +1900,8 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
             {"Statement Line": "Stock-Based Compensation", "Resolved Tag": "ShareBasedCompensation",
              "Reason": "preferred", "Taxonomy": "us-gaap", "Unit": "USD"},
             {"Statement Line": "Depreciation & Amortization",
-             "Resolved Tag": _da_tags[0] if _da_tags else "",
-             "Reason": "preferred|balance_sheet_style", "Taxonomy": "us-gaap", "Unit": "USD"},
+             "Resolved Tag": da_tag or "",
+             "Reason": "preferred|ytd_to_quarterly", "Taxonomy": "us-gaap", "Unit": "USD"},
             {"Statement Line": "Cash From Operations (CFO)",
              "Resolved Tag": "NetCashProvidedByUsedInOperatingActivities", "Reason": "preferred|ytd_to_quarterly",
              "Taxonomy": "us-gaap", "Unit": "USD"},
@@ -2184,41 +1913,24 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     )
 
 
-    # --------------- Debt Proxy (Balance Sheet) ---------------
-    # Debt proxy: use balance-sheet-style extraction (no fp filter) with an expanded
-    # HOOD-specific tag list. The prior implementation used sum_quarterly_facts which
-    # filters fp to "Q*" records, silently dropping BS tags filed under fp=FY or
-    # non-standard labels. HOOD is a broker-dealer; standard debt tags may not capture
-    # securities-lending or credit-facility liabilities.
-    # Corporate debt only — excludes SecuritiesLoaned and PayablesToBrokerDealers
-    # which are operational brokerage liabilities offset by corresponding assets.
-    # Including them inflated Net Debt by $3-15B and distorted the equity bridge.
+    # --------------- Corporate Debt (Balance Sheet) ---------------
+    # First tag with a value wins. These tags overlap (LongTermDebt includes its own
+    # noncurrent part), so adding them up would count the same borrowing twice.
     _debt_tags = [
         "LongTermDebt",
         "LongTermDebtNoncurrent",
+        "LineOfCredit",
         "ConvertibleNotesPayable",
         "ConvertibleDebtNoncurrent",
     ]
-    debt_proxy = sum_balance_sheet_facts(
-        facts,
-        tags=_debt_tags,
-        quarters=quarters,
-    ).rename(columns={"SUM": "Total Debt (Proxy)"})
-
-    _found_debt = [t for t in _debt_tags if _tag_exists(facts, t, "us-gaap")]
-    logger.debug("[COMPANYFACTS] Debt proxy tags present in XBRL: %s", _found_debt or 'none')
-    if debt_proxy.empty or debt_proxy["Total Debt (Proxy)"].fillna(0).eq(0).all():
-        logger.warning("[COMPANYFACTS] WARNING: Total Debt proxy is zero or empty. "
-                       "HOOD may use non-standard liability tags not yet in the candidate list.")
-
-    if not debt_proxy.empty:
-        wide_debt = debt_proxy.set_index("quarter_end").T
-        wide_debt.columns = [d.date().isoformat() for d in wide_debt.columns]
-        wide_debt.insert(0, "Line Item", ["Total Debt (Proxy)"])
-        wide_debt = wide_debt.reset_index(drop=True)
-        bs_tbl = pd.concat([bs_tbl, wide_debt], ignore_index=True)
-
-
+    debt = coalesce_tags_by_end(facts, _debt_tags)
+    if debt["value"].notna().any():
+        wide_debt = wide_from_series(debt, "Corporate Debt", "end", "value", quarters)
+        keep = [c for c in wide_debt.columns if c == "Line Item" or c in bs_tbl.columns]
+        bs_tbl = pd.concat([bs_tbl, wide_debt[keep]], ignore_index=True)
+    else:
+        logger.warning("[COMPANYFACTS] No corporate debt tag found. Fill in the Corporate Debt "
+                       "row from the borrowings note before you build the model.")
 
     tag_report = pd.concat([is_rep.assign(Statement="IS"), bs_rep.assign(Statement="BS"), cf_rep.assign(Statement="CF")], ignore_index=True)
     return is_tbl, bs_tbl, cf_tbl, tag_report
@@ -2228,12 +1940,12 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
 # CLI and Main Entry Point
 # ---------------------------------------------------------------------------
 
-def main():
+def main(argv: Optional[List[str]] = None) -> None:
     """Main entry point: parse arguments and run both extraction pipelines."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--ticker", type=str, default=TICKER)
     parser.add_argument("--quarters", type=int, default=10)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     ticker = args.ticker.upper().strip()
     quarters = int(args.quarters)
@@ -2280,7 +1992,7 @@ def main():
     logger.info("\nNotes:")
     logger.info("1) Assets under custody may be blank. If it is not in statements, it is a KPI in MD&A, not GAAP.")
     logger.info("2) If 'Other revenue' is noisy, tighten its regex from '\\bother\\b' to the exact label from the statement.")
-    logger.info("3) Companyfacts 'Total Debt (Proxy)' is HOOD-specific: ConvertibleDebtNoncurrent + SecuritiesBorrowedLiability.")
+    logger.info("3) Securities Loaned is customer collateral. Corporate Debt is a separate row.")
 
 
 if __name__ == "__main__":
