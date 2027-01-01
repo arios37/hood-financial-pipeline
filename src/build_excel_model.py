@@ -1027,7 +1027,7 @@ def build_balance_sheet(
     # ---- Balance check ----
     _separator(ws, R["sep_check"], total_cols)
     _section_header(ws, R["check_header"], "Balance Check (forecast)", total_cols)
-    _row_label(ws, R["Total Assets"], "  Cash + Receivables + Net Other Assets")
+    _row_label(ws, R["Total Assets"], "  All Cash + Receivables + Net Other Assets")
     _row_label(ws, R["Total LE"], "  Liabilities + Equity")
     _row_label(ws, R["Check"], "Assets - Liabilities - Equity", True)
     for period in FCST_YEARS:
@@ -1452,8 +1452,8 @@ def build_valuation(ws, cell_refs: dict[str, str], lay: Layout) -> None:
         [
             "Downside means the market paid for more growth, or accepted a lower return, than this case "
             "assumes. It does not show that the stock was mispriced.",
-            "Corporate cash is counted twice. Its interest ($167M in FY2025) is in net interest revenue, so it "
-            "lifts FCF, and the same cash is added through net debt. That is worth about $1.20 to $2.20 a "
+            "Corporate cash is partly counted twice. Its interest ($167M in FY2025) is in net interest revenue, so it "
+            "lifts FCF, and the same cash is added through net debt. That is worth about $1.30 to $2.20 a "
             "share in the base case. The $32M of interest on credit facilities works the other way, by about "
             "$0.20 to $0.40, because that debt is also subtracted.",
             "The share count is held at the Q4 2025 diluted average. New shares from SBC are not modeled.",

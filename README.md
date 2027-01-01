@@ -199,9 +199,11 @@ the checks that need the cleaned data and says so.
   the model.
 - **Corporate cash is partly counted twice.** Net interest revenue includes the interest on
   Robinhood's own cash, $167 million in FY2025, so it is in free cash flow. The same cash is then
-  added through net debt. That is worth $1.20 a share if the interest stays flat, and $2.18 if it
+  added through net debt. That is worth $1.27 a share if the interest stays flat, and $2.18 if it
   grows with net interest revenue. The $32 million of interest on credit facilities works the other
-  way, by $0.23 to $0.42, because that debt is also subtracted.
+  way, by $0.24 to $0.42, because that debt is also subtracted.
+- **All of the cash counts as spare.** A broker has to hold some of its $4,261 million as regulatory
+  capital. I don't take any off.
 - **I did not re-run the live SEC pull for the latest changes.** The extraction code is tested on
   made-up filings. The snapshot is an earlier pull plus numbers from Robinhood's releases, and
   [data/sample/SOURCES.md](data/sample/SOURCES.md) says which is which.

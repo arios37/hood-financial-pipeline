@@ -203,7 +203,7 @@ def forecast_cells(a: Inputs, start: Start, years: list[Year]) -> StatementCells
             "Securities Loaned (customer collateral)": start.securities_loaned,
             "Corporate Debt": y.debt,
             "Stockholders' Equity": y.equity,
-            "Cash + Receivables + Net Other Assets": y.cash
+            "All Cash + Receivables + Net Other Assets": y.cash
             + start.restricted
             + y.receivables
             + y.other_assets,

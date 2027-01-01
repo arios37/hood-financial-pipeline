@@ -147,7 +147,8 @@ def test_interest_on_corporate_cash_is_sized():
     a, shares = inputs("base"), inputs("base")["shares_diluted"]
 
     def size(interest):
-        flat = interest * (1 - a["tax_rate_y1"]) / a["wacc"] / shares
+        # Mid-year discounting, like the model.
+        flat = interest * (1 - a["tax_rate_y1"]) / a["wacc"] * (1 + a["wacc"]) ** 0.5 / shares
         # Growing: the value with this much less net interest revenue, and no cost attached.
         start = rebuild.Start(
             (0.0, interest, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, debt=0.0, equity=interest
