@@ -26,6 +26,7 @@ Thumbs.db
 # Data & output (keep structure, ignore contents)
 data/*
 !data/.gitkeep
+!data/sample/
 output/*
 !output/.gitkeep
 
