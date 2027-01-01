@@ -33,7 +33,7 @@ ASSETS = {
     "Sensitivity Analysis": "sensitivity_analysis",
     "Model Guide": "model_guide",
 }
-DPI = 150
+DPI = 140  # keeps every file under the 500 KB pre-commit limit
 HIDE_OLD_QUARTERS = {"Income Statement", "Balance Sheet", "Cash Flow"}
 
 
@@ -49,6 +49,17 @@ def prepare(source: Path, target: Path) -> list[str]:
             setattr(ws.page_margins, side, 0.2)
         ws.oddHeader.center.text = ws.oddFooter.center.text = ""
         if ws.title in HIDE_OLD_QUARTERS:
+            # A note spans the label and the first eight quarters. Most of those get hidden, so
+            # stretch it over the whole sheet, which leaves the same width showing.
+            for area in list(ws.merged_cells.ranges):
+                if ws.cell(area.min_row, 1).alignment.wrap_text:
+                    ws.unmerge_cells(area.coord)
+                    ws.merge_cells(
+                        start_row=area.min_row,
+                        start_column=1,
+                        end_row=area.max_row,
+                        end_column=ws.max_column,
+                    )
             # LibreOffice stores equal widths as one B:S range. Split it, or hiding B hides all.
             width = ws.column_dimensions["B"].width
             for cell in ws[3][1:]:
