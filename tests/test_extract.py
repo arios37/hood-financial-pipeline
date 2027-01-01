@@ -35,32 +35,42 @@ def by_end(df, col):
 
 # -- Balance sheet ----------------------------------------------------------
 
+
 def balances(*pairs):
     return [fact(None, *p) for p in pairs]
 
 
 def test_balance_sheet_keeps_year_end_from_the_10k():
     """The December balance is tagged fp=FY and only exists in the 10-K."""
-    data = facts(StockholdersEquity=balances(
-        ("2025-06-30", 120, "Q2", "10-Q", "2025-08-01"),
-        ("2025-09-30", 130, "Q3", "10-Q", "2025-11-01"),
-        ("2025-12-31", 999, "FY", "10-K", "2026-02-15"),
-    ))
+    data = facts(
+        StockholdersEquity=balances(
+            ("2025-06-30", 120, "Q2", "10-Q", "2025-08-01"),
+            ("2025-09-30", 130, "Q3", "10-Q", "2025-11-01"),
+            ("2025-12-31", 999, "FY", "10-K", "2026-02-15"),
+        )
+    )
     wide, _ = x.build_companyfacts_statement(
-        data, [x.LineSpec("Total Equity", ["StockholdersEquity"]),
-               x.LineSpec("Securities Loaned", ["SecuritiesLoaned"])])
+        data,
+        [
+            x.LineSpec("Total Equity", ["StockholdersEquity"]),
+            x.LineSpec("Securities Loaned", ["SecuritiesLoaned"]),
+        ],
+    )
     row = wide.set_index("Line Item").loc["Total Equity"]
     assert row["2025-12-31"] == 999
     assert row["2025-09-30"] == 130
 
 
 def test_balance_sheet_uses_latest_filing_for_a_restated_date():
-    data = facts(StockholdersEquity=balances(
-        ("2024-12-31", 100, "FY", "10-K", "2025-02-15"),
-        ("2024-12-31", 101, "Q1", "10-Q", "2025-05-01"),
-    ))
+    data = facts(
+        StockholdersEquity=balances(
+            ("2024-12-31", 100, "FY", "10-K", "2025-02-15"),
+            ("2024-12-31", 101, "Q1", "10-Q", "2025-05-01"),
+        )
+    )
     assert by_end(x.extract_fact_all(data, "StockholdersEquity"), "StockholdersEquity") == {
-        "2024-12-31": 101}
+        "2024-12-31": 101
+    }
 
 
 def test_overlapping_debt_tags_are_not_added_up():
@@ -71,6 +81,7 @@ def test_overlapping_debt_tags_are_not_added_up():
 
 
 # -- Q4 from the annual figure ----------------------------------------------
+
 
 @pytest.mark.parametrize("order", [[Q1, H1, Q2, M9, Q3, FY], [Q1, Q2, H1, Q3, M9, FY]])
 def test_q4_is_annual_less_three_quarters_in_any_order(order):
@@ -92,6 +103,7 @@ def test_q4_missing_tag_gives_empty_frame():
 
 # -- Year to date to quarterly ----------------------------------------------
 
+
 def test_ytd_facts_ignore_three_month_facts_with_the_same_end_date():
     data = facts(CFO=[Q1, H1, Q2, M9, Q3, FY])
     ytd = x.extract_fact_all(data, "CFO", ytd_only=True)
@@ -100,8 +112,9 @@ def test_ytd_facts_ignore_three_month_facts_with_the_same_end_date():
 
 
 def test_ytd_gap_gives_blank_not_a_two_quarter_number():
-    df = pd.DataFrame({"end": ["2023-09-30", "2023-12-31", "2024-03-31", "2024-09-30"],
-                       "c": [300, 400, 90, 250]})
+    df = pd.DataFrame(
+        {"end": ["2023-09-30", "2023-12-31", "2024-03-31", "2024-09-30"], "c": [300, 400, 90, 250]}
+    )
     got = x.ytd_to_quarterly(df, "c")["c"].tolist()
     assert math.isnan(got[0]), "9 months with no June figure is not a quarter"
     assert got[1:3] == [100, 90]
@@ -110,49 +123,84 @@ def test_ytd_gap_gives_blank_not_a_two_quarter_number():
 
 # -- The whole CompanyFacts step, offline -----------------------------------
 
+
 def test_companyfacts_pipeline_wiring(monkeypatch):
     """Run the live code path on made-up filings, with the network calls replaced."""
+
     def flow(q1, q2, q3, fy):
         out = []
         for (s, e, v, fp, form, filed), val in zip(
-            [("2025-01-01", "2025-03-31", 0, "Q1", "10-Q", "2025-05-01"),
-             ("2025-04-01", "2025-06-30", 0, "Q2", "10-Q", "2025-08-01"),
-             ("2025-07-01", "2025-09-30", 0, "Q3", "10-Q", "2025-11-01"),
-             ("2025-01-01", "2025-12-31", 0, "FY", "10-K", "2026-02-15")],
-            (q1, q2, q3, fy)):
+            [
+                ("2025-01-01", "2025-03-31", 0, "Q1", "10-Q", "2025-05-01"),
+                ("2025-04-01", "2025-06-30", 0, "Q2", "10-Q", "2025-08-01"),
+                ("2025-07-01", "2025-09-30", 0, "Q3", "10-Q", "2025-11-01"),
+                ("2025-01-01", "2025-12-31", 0, "FY", "10-K", "2026-02-15"),
+            ],
+            (q1, q2, q3, fy),
+        ):
             out.append(fact(s, e, val, fp, form, filed))
         return out
 
     def ytd(q1, h1, m9, fy):
-        return [fact("2025-01-01", e, v, fp, form, filed) for v, (e, fp, form, filed) in zip(
-            (q1, h1, m9, fy),
-            [("2025-03-31", "Q1", "10-Q", "2025-05-01"),
-             ("2025-06-30", "Q2", "10-Q", "2025-08-01"),
-             ("2025-09-30", "Q3", "10-Q", "2025-11-01"),
-             ("2025-12-31", "FY", "10-K", "2026-02-15")])]
+        return [
+            fact("2025-01-01", e, v, fp, form, filed)
+            for v, (e, fp, form, filed) in zip(
+                (q1, h1, m9, fy),
+                [
+                    ("2025-03-31", "Q1", "10-Q", "2025-05-01"),
+                    ("2025-06-30", "Q2", "10-Q", "2025-08-01"),
+                    ("2025-09-30", "Q3", "10-Q", "2025-11-01"),
+                    ("2025-12-31", "FY", "10-K", "2026-02-15"),
+                ],
+            )
+        ]
 
     def bal(*vals):
-        return balances(*[(e, v, fp, form, filed) for v, (e, fp, form, filed) in zip(
-            vals, [("2025-09-30", "Q3", "10-Q", "2025-11-01"),
-                   ("2025-12-31", "FY", "10-K", "2026-02-15")])])
+        return balances(
+            *[
+                (e, v, fp, form, filed)
+                for v, (e, fp, form, filed) in zip(
+                    vals,
+                    [
+                        ("2025-09-30", "Q3", "10-Q", "2025-11-01"),
+                        ("2025-12-31", "FY", "10-K", "2026-02-15"),
+                    ],
+                )
+            ]
+        )
 
     data = facts(
-        Revenues=flow(10, 20, 30, 100), OperatingExpenses=flow(5, 6, 7, 25),
-        IncomeTaxExpenseBenefit=flow(1, 1, 1, 4), NetIncomeLoss=flow(4, 13, 22, 71),
+        Revenues=flow(10, 20, 30, 100),
+        OperatingExpenses=flow(5, 6, 7, 25),
+        IncomeTaxExpenseBenefit=flow(1, 1, 1, 4),
+        NetIncomeLoss=flow(4, 13, 22, 71),
         ShareBasedCompensation=ytd(1, 3, 6, 10),
         DepreciationDepletionAndAmortization=ytd(2, 4, 6, 9),
         NetCashProvidedByUsedInOperatingActivities=ytd(7, 9, 30, 20),
         PaymentsToAcquireProductiveAssets=ytd(1, 2, 3, 5),
         CashAndCashEquivalentsAtCarryingValue=bal(50, 60),
-        StockholdersEquity=bal(70, 80), SecuritiesLoaned=bal(900, 800), LongTermDebt=bal(3, 4),
+        StockholdersEquity=bal(70, 80),
+        SecuritiesLoaned=bal(900, 800),
+        LongTermDebt=bal(3, 4),
     )
     data["facts"]["us-gaap"]["WeightedAverageNumberOfDilutedSharesOutstanding"] = {
-        "units": {"shares": flow(100, 101, 102, 101)}}
+        "units": {"shares": flow(100, 101, 102, 101)}
+    }
     monkeypatch.setattr(x, "get_companyfacts", lambda cik: data)
-    monkeypatch.setattr(x, "get_last_10q_accessions", lambda cik, n: [
-        ("c", "2025-09-30"), ("b", "2025-06-30"), ("a", "2025-03-31")])
-    monkeypatch.setattr(x, "extract_revenue_segments", lambda accn, **kw: {
-        "Transaction-based Revenue": 1.0, "Net Interest Revenue": 2.0, "Other Revenue": 3.0})
+    monkeypatch.setattr(
+        x,
+        "get_last_10q_accessions",
+        lambda cik, n: [("c", "2025-09-30"), ("b", "2025-06-30"), ("a", "2025-03-31")],
+    )
+    monkeypatch.setattr(
+        x,
+        "extract_revenue_segments",
+        lambda accn, **kw: {
+            "Transaction-based Revenue": 1.0,
+            "Net Interest Revenue": 2.0,
+            "Other Revenue": 3.0,
+        },
+    )
 
     is_tbl, bs_tbl, cf_tbl, report = x.run_companyfacts_pipeline("HOOD", "0", 10)
     q4 = "2025-12-31"

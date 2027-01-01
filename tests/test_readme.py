@@ -19,10 +19,13 @@ SAMPLE = REPO_ROOT / "sample" / "HOOD_Financial_Model.xlsx"
 def table(header):
     """Rows of the README table whose header row has these columns: label -> cells."""
     lines = README.splitlines()
-    start = next(i for i, line in enumerate(lines)
-                 if [c.strip() for c in line.strip("|").split("|")][1:] == header)
+    start = next(
+        i
+        for i, line in enumerate(lines)
+        if [c.strip() for c in line.strip("|").split("|")][1:] == header
+    )
     rows = {}
-    for line in lines[start + 2:]:
+    for line in lines[start + 2 :]:
         if not line.startswith("|"):
             break
         label, *cells = [c.strip() for c in line.strip("|").split("|")]
@@ -34,10 +37,12 @@ def test_headline_table(calculated):
     wb = calculated["base"]
     rows = table([f"FY{LAST_ACTUAL_YEAR}A", *FCST_YEARS])
     assert len(rows) == 4
-    for label, sheet, line in (("Revenue", "Income Statement", "Total Revenue"),
-                               ("Operating income", "Income Statement", "Operating Income"),
-                               ("Net income", "Income Statement", "Net Income"),
-                               ("Free cash flow", "Cash Flow", "Free Cash Flow")):
+    for label, sheet, line in (
+        ("Revenue", "Income Statement", "Total Revenue"),
+        ("Operating income", "Income Statement", "Operating Income"),
+        ("Net income", "Income Statement", "Net Income"),
+        ("Free cash flow", "Cash Flow", "Free Cash Flow"),
+    ):
         model = [sum(value(wb[sheet], line, q) for q in BASE_QUARTERS)]
         model += [value(wb[sheet], line, y) for y in FCST_YEARS]
         assert rows[label] == [f"{v:,.0f}" for v in model], label
@@ -46,8 +51,12 @@ def test_headline_table(calculated):
 def test_valuation_table(calculated):
     rows = table(["Bear", "Base", "Bull"])
     assert len(rows) == 4
-    for cells, key in zip(rows.values(), ("Sum DCF", "Sum DCF ex SBC", "Sum EBITDA", "Sum Revenue")):
-        model = [calculated[s]["Valuation"][f"B{VAL_ROW[key]}"].value for s in ("bear", "base", "bull")]
+    for cells, key in zip(
+        rows.values(), ("Sum DCF", "Sum DCF ex SBC", "Sum EBITDA", "Sum Revenue")
+    ):
+        model = [
+            calculated[s]["Valuation"][f"B{VAL_ROW[key]}"].value for s in ("bear", "base", "bull")
+        ]
         assert cells == [f"${v:,.2f}" for v in model], key
 
 

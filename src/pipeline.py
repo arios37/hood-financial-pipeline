@@ -22,9 +22,7 @@ from src.validate_model import validate
 logger = logging.getLogger(__name__)
 
 
-def run_pipeline(
-    skip_extract: bool = False, sample: bool = False, scenario: str = "base"
-) -> None:
+def run_pipeline(skip_extract: bool = False, sample: bool = False, scenario: str = "base") -> None:
     """Run the pipeline and stop at the first stage that fails.
 
     Args:

@@ -19,10 +19,14 @@ def main() -> None:
     """Parse the command line and run the pipeline."""
     parser = argparse.ArgumentParser(description="HOOD Financial Pipeline")
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--sample", action="store_true",
-                        help="build from the committed snapshot in data/sample/ (no network)")
-    source.add_argument("--skip-extract", action="store_true",
-                        help="use the raw CSVs already in data/")
+    source.add_argument(
+        "--sample",
+        action="store_true",
+        help="build from the committed snapshot in data/sample/ (no network)",
+    )
+    source.add_argument(
+        "--skip-extract", action="store_true", help="use the raw CSVs already in data/"
+    )
     parser.add_argument("--scenario", choices=["bull", "base", "bear"], default="base")
     args = parser.parse_args()
 

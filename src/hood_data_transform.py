@@ -72,29 +72,29 @@ OUTPUT_FILES: dict[str, Path] = {
 # values are the clean names used in output and downstream analysis.
 LABEL_MAP: dict[str, str] = {
     # Income Statement — revenue segments (from XLSX note schedule)
-    "Transaction-based Revenue":     "Transaction-based Revenue",
-    "Net Interest Revenue":          "Net Interest Revenue",
-    "Other Revenue":                 "Other Revenue",
+    "Transaction-based Revenue": "Transaction-based Revenue",
+    "Net Interest Revenue": "Net Interest Revenue",
+    "Other Revenue": "Other Revenue",
     # Income Statement — totals & costs
-    "Total Revenue":                 "Total Revenue",
-    "Operating Expenses":            "Operating Expenses",
-    "Stock-Based Compensation":      "Stock-Based Compensation",
-    "Tax Provision":                 "Tax Provision",
-    "Net Income":                    "Net Income",
-    "Diluted Shares":                "Diluted Shares",
+    "Total Revenue": "Total Revenue",
+    "Operating Expenses": "Operating Expenses",
+    "Stock-Based Compensation": "Stock-Based Compensation",
+    "Tax Provision": "Tax Provision",
+    "Net Income": "Net Income",
+    "Diluted Shares": "Diluted Shares",
     # Balance Sheet
-    "Cash & Equivalents":            "Cash & Cash Equivalents",
-    "Restricted Cash":               "Restricted Cash",
-    "Receivables":                   "Receivables",
-    "Payables":                      "Payables",
-    "Securities Loaned":             "Securities Loaned",
-    "Corporate Debt":                "Corporate Debt",
-    "Total Equity":                  "Stockholders' Equity",
+    "Cash & Equivalents": "Cash & Cash Equivalents",
+    "Restricted Cash": "Restricted Cash",
+    "Receivables": "Receivables",
+    "Payables": "Payables",
+    "Securities Loaned": "Securities Loaned",
+    "Corporate Debt": "Corporate Debt",
+    "Total Equity": "Stockholders' Equity",
     # Cash Flow
-    "Depreciation & Amortization":   "Depreciation & Amortization",
-    "Cash From Operations (CFO)":    "Cash from Operations",
-    "Capex (Productive Assets)":     "Capital Expenditures",
-    "Free Cash Flow":                "Free Cash Flow",
+    "Depreciation & Amortization": "Depreciation & Amortization",
+    "Cash From Operations (CFO)": "Cash from Operations",
+    "Capex (Productive Assets)": "Capital Expenditures",
+    "Free Cash Flow": "Free Cash Flow",
 }
 
 # Desired presentation order per statement type (after label mapping).
@@ -142,6 +142,7 @@ FFILL_STATEMENTS: set[str] = {"BS"}
 # ---------------------------------------------------------------------------
 # Core transformation
 # ---------------------------------------------------------------------------
+
 
 def quarter_label(dt: pd.Timestamp) -> str:
     """
@@ -192,7 +193,7 @@ def _validate(df: pd.DataFrame, stmt: str, filepath: str) -> None:
     # 1. Detect monotonically non-decreasing rows within any calendar year
     #    (strong signal that values are YTD cumulative, not true quarterly).
     #    Balances are snapshots, so this does not apply to the balance sheet.
-    for row_label in (df.index if stmt != "BS" else []):
+    for row_label in df.index if stmt != "BS" else []:
         row = pd.to_numeric(df.loc[row_label], errors="coerce")
         row = row.dropna()
         if row.empty:
@@ -233,8 +234,7 @@ def _validate(df: pd.DataFrame, stmt: str, filepath: str) -> None:
         row = pd.to_numeric(df.loc[row_label], errors="coerce").fillna(0)
         if (row == 0).all():
             issues.append(
-                f"  [{stmt}] '{row_label}' is zero across all periods — "
-                "verify XBRL tag resolution."
+                f"  [{stmt}] '{row_label}' is zero across all periods — verify XBRL tag resolution."
             )
 
     if issues:
@@ -269,18 +269,27 @@ def _estimate_q4_segments(df: pd.DataFrame, flags: list[dict[str, str]]) -> None
         df.loc["Other Revenue", col] = round(total - df.loc[SEGMENTS[:2], col].sum(), 1)
         for seg in SEGMENTS:
             flags.append({"line": seg, "period": quarter_label(col), "kind": "estimated"})
-        logger.warning("  [IS] %s segment revenue is an estimate from the Q1-Q3 mix",
-                       quarter_label(col))
+        logger.warning(
+            "  [IS] %s segment revenue is an estimate from the Q1-Q3 mix", quarter_label(col)
+        )
 
 
 def _forward_fill(df: pd.DataFrame, flags: list[dict[str, str]]) -> pd.DataFrame:
     """Carry a missing balance forward from the last quarter, and flag every cell filled."""
     filled = df.ffill(axis=1)
     for line, col in zip(*((df.isna() & filled.notna()).to_numpy().nonzero())):
-        flags.append({"line": str(df.index[line]), "period": quarter_label(df.columns[col]),
-                      "kind": "forward_filled"})
-        logger.warning("  [BS] %s %s is missing. Carried forward from the prior quarter.",
-                       df.index[line], quarter_label(df.columns[col]))
+        flags.append(
+            {
+                "line": str(df.index[line]),
+                "period": quarter_label(df.columns[col]),
+                "kind": "forward_filled",
+            }
+        )
+        logger.warning(
+            "  [BS] %s %s is missing. Carried forward from the prior quarter.",
+            df.index[line],
+            quarter_label(df.columns[col]),
+        )
     return filled
 
 
@@ -337,8 +346,8 @@ def load_and_transform(filepath: str, stmt: str) -> tuple[pd.DataFrame, list[dic
 
     # 2. Parse & sort date columns ascending (oldest quarter on left)
     df.columns = pd.to_datetime(df.columns, errors="coerce")
-    df = df.loc[:, df.columns.notna()]   # drop any unparseable column headers
-    df = df.sort_index(axis=1)           # oldest quarter on left
+    df = df.loc[:, df.columns.notna()]  # drop any unparseable column headers
+    df = df.sort_index(axis=1)  # oldest quarter on left
 
     # 3. Coerce to numeric (blanks, dashes, non-numeric → NaN)
     df = df.apply(pd.to_numeric, errors="coerce")
@@ -351,8 +360,12 @@ def load_and_transform(filepath: str, stmt: str) -> tuple[pd.DataFrame, list[dic
     # Later quarters would shift the base year without moving the FY labels.
     later = [c for c in df.columns if c.year > LAST_ACTUAL_YEAR]
     if later:
-        logger.warning("  [%s] Dropping %d quarter(s) after FY%d: the forecast starts there.",
-                       stmt, len(later), LAST_ACTUAL_YEAR)
+        logger.warning(
+            "  [%s] Dropping %d quarter(s) after FY%d: the forecast starts there.",
+            stmt,
+            len(later),
+            LAST_ACTUAL_YEAR,
+        )
         df = df.drop(columns=later)
 
     # 5. Fill gaps, and keep a record of every cell filled. Balances may be carried
@@ -367,7 +380,7 @@ def load_and_transform(filepath: str, stmt: str) -> tuple[pd.DataFrame, list[dic
     #    Desired items appear first (in defined order), then any unexpected rows
     #    (likely new data or unmapped items) appear at the end.
     desired = [r for r in ROW_ORDER[stmt] if r in df.index]
-    extra   = [r for r in df.index if r not in desired]
+    extra = [r for r in df.index if r not in desired]
     df = df.loc[desired + extra]
 
     # 7. Human-readable quarter labels (e.g., "2025-09-30" → "Q3 2025")
@@ -382,6 +395,7 @@ def load_and_transform(filepath: str, stmt: str) -> tuple[pd.DataFrame, list[dic
 # ---------------------------------------------------------------------------
 # Data quality gate
 # ---------------------------------------------------------------------------
+
 
 def _check_data_quality(df: pd.DataFrame, name: str) -> None:
     """
@@ -415,8 +429,7 @@ def _check_data_quality(df: pd.DataFrame, name: str) -> None:
     bad_pct = bad / total
     if bad_pct > 0.20:
         raise ValueError(
-            f"{name}: {bad_pct:.0%} of values are zero/NaN "
-            f"(threshold 20%) — check extraction step"
+            f"{name}: {bad_pct:.0%} of values are zero/NaN (threshold 20%) — check extraction step"
         )
     logger.info("  [OK] %s: data quality %d%% filled", name, round(100 * (1 - bad_pct)))
 
@@ -424,6 +437,7 @@ def _check_data_quality(df: pd.DataFrame, name: str) -> None:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 
 def main(raw_dir: Path = DATA_DIR) -> None:
     """
@@ -500,9 +514,9 @@ def main(raw_dir: Path = DATA_DIR) -> None:
         "statements": {
             key: {
                 "periods": list(df.columns),
-                "count":   len(df.columns),
-                "first":   df.columns[0]  if len(df.columns) else None,
-                "last":    df.columns[-1] if len(df.columns) else None,
+                "count": len(df.columns),
+                "first": df.columns[0] if len(df.columns) else None,
+                "last": df.columns[-1] if len(df.columns) else None,
                 "filled_cells": flags[key],
             }
             for key, df in (("IS", df_is), ("BS", df_bs), ("CF", df_cf))

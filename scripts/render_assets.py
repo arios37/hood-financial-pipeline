@@ -54,8 +54,12 @@ def prepare(source: Path, target: Path) -> list[str]:
             for cell in ws[3][1:]:
                 label = str(cell.value or "")
                 ws.column_dimensions[cell.column_letter] = ColumnDimension(
-                    ws, index=cell.column_letter, width=width, customWidth=True,
-                    hidden=label.startswith("Q") and int(label[3:]) < LAST_ACTUAL_YEAR)
+                    ws,
+                    index=cell.column_letter,
+                    width=width,
+                    customWidth=True,
+                    hidden=label.startswith("Q") and int(label[3:]) < LAST_ACTUAL_YEAR,
+                )
     wb.save(target)
     return wb.sheetnames
 
@@ -65,11 +69,28 @@ def main(source: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "model.xlsx"
         sheets = prepare(source, copy)
-        subprocess.run([str(soffice_path()), f"-env:UserInstallation=file://{tmp}/profile",
-                        "--headless", "--convert-to", "pdf", "--outdir", tmp, str(copy)],
-                       check=True, capture_output=True, timeout=180)
-        boxes = subprocess.run(["pdftotext", "-bbox", f"{tmp}/model.pdf", "-"],
-                               check=True, capture_output=True, text=True, timeout=180).stdout
+        subprocess.run(
+            [
+                str(soffice_path()),
+                f"-env:UserInstallation=file://{tmp}/profile",
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                tmp,
+                str(copy),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=180,
+        )
+        boxes = subprocess.run(
+            ["pdftotext", "-bbox", f"{tmp}/model.pdf", "-"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        ).stdout
         pages = boxes.split("<page ")[1:]
         if len(pages) != len(sheets):
             raise RuntimeError(f"expected {len(sheets)} pages, got {len(pages)}")
@@ -77,11 +98,31 @@ def main(source: Path) -> None:
             right = max(float(x) for x in re.findall(r'xMax="([\d.]+)"', page)) + 14
             bottom = max(float(y) for y in re.findall(r'yMax="([\d.]+)"', page)) + 14
             scale = DPI / 72
-            subprocess.run(["pdftoppm", "-r", str(DPI), "-f", str(number), "-l", str(number),
-                            "-x", "0", "-y", "0", "-W", str(round(right * scale)),
-                            "-H", str(round(bottom * scale)), "-png", "-singlefile",
-                            f"{tmp}/model.pdf", str(REPO_ROOT / "assets" / ASSETS[sheet])],
-                           check=True, timeout=180)
+            subprocess.run(
+                [
+                    "pdftoppm",
+                    "-r",
+                    str(DPI),
+                    "-f",
+                    str(number),
+                    "-l",
+                    str(number),
+                    "-x",
+                    "0",
+                    "-y",
+                    "0",
+                    "-W",
+                    str(round(right * scale)),
+                    "-H",
+                    str(round(bottom * scale)),
+                    "-png",
+                    "-singlefile",
+                    f"{tmp}/model.pdf",
+                    str(REPO_ROOT / "assets" / ASSETS[sheet]),
+                ],
+                check=True,
+                timeout=180,
+            )
 
 
 if __name__ == "__main__":

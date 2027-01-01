@@ -25,8 +25,11 @@ class RecalcError(RuntimeError):
 def soffice_path() -> str | None:
     """Path to LibreOffice, or None when it is not installed."""
     mac = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
-    return (shutil.which("soffice") or shutil.which("libreoffice")
-            or (mac if os.path.exists(mac) else None))
+    return (
+        shutil.which("soffice")
+        or shutil.which("libreoffice")
+        or (mac if os.path.exists(mac) else None)
+    )
 
 
 def recalc_required() -> bool:
@@ -52,10 +55,20 @@ def recalculate(src: Path, dst: Path) -> Path:
         out_dir = Path(tmp) / "out"
         try:
             run = subprocess.run(
-                [exe, f"-env:UserInstallation=file://{tmp}/profile", "--headless",
-                 "--convert-to", "xlsx:Calc MS Excel 2007 XML",
-                 "--outdir", str(out_dir), str(bare)],
-                capture_output=True, text=True, timeout=180, check=False,
+                [
+                    exe,
+                    f"-env:UserInstallation=file://{tmp}/profile",
+                    "--headless",
+                    "--convert-to",
+                    "xlsx:Calc MS Excel 2007 XML",
+                    "--outdir",
+                    str(out_dir),
+                    str(bare),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise RecalcError("LibreOffice timed out") from exc

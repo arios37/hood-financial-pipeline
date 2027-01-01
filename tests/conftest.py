@@ -44,5 +44,7 @@ def soffice():
 def calculated(built, soffice, tmp_path_factory):
     """Scenario name -> recalculated workbook, read as values."""
     out = tmp_path_factory.mktemp("calculated")
-    return {name: load_workbook(recalculate(path, out / path.name), data_only=True)
-            for name, path in built.items()}
+    return {
+        name: load_workbook(recalculate(path, out / path.name), data_only=True)
+        for name, path in built.items()
+    }

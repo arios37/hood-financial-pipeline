@@ -75,30 +75,61 @@ CSVS = {
     "BS": (DATA_DIR / "model_balance_sheet.csv", "Balance Sheet"),
     "CF": (DATA_DIR / "model_cash_flow.csv", "Cash Flow"),
 }
-TOLERANCE = 1.0          # $M, for statement ties
+TOLERANCE = 1.0  # $M, for statement ties
 PRICE_TOLERANCE = 0.005  # $ per share
 
 # Labels that must sit on the row the layout gives them.
 EXPECTED_LABELS = {
-    "Income Statement": (IS_ROW, {
-        "Total Revenue": "Total Revenue", "Total Costs": "Total Operating Expenses",
-        "Operating Income": "Operating Income", "Tax Provision": "Tax Expense",
-        "Net Income": "Net Income"}),
-    "Balance Sheet": (BS_ROW, {
-        "Cash": "Cash & Cash Equivalents", "Net Other Assets": "Net Other Assets",
-        "Securities Loaned": "Securities Loaned (customer collateral)",
-        "Corporate Debt": "Corporate Debt", "Equity": "Stockholders' Equity"}),
-    "Cash Flow": (CF_ROW, {
-        "CFO": "Cash from Operations", "FCF": "Free Cash Flow",
-        "Bridge Check": "Balance Sheet Cash - Ending Cash"}),
-    "Valuation": (VAL_ROW, {
-        "EV": "Enterprise Value", "Price": "DCF Value per Share ($)",
-        "Exit Price": "Exit Multiple Value per Share ($)"}),
+    "Income Statement": (
+        IS_ROW,
+        {
+            "Total Revenue": "Total Revenue",
+            "Total Costs": "Total Operating Expenses",
+            "Operating Income": "Operating Income",
+            "Tax Provision": "Tax Expense",
+            "Net Income": "Net Income",
+        },
+    ),
+    "Balance Sheet": (
+        BS_ROW,
+        {
+            "Cash": "Cash & Cash Equivalents",
+            "Net Other Assets": "Net Other Assets",
+            "Securities Loaned": "Securities Loaned (customer collateral)",
+            "Corporate Debt": "Corporate Debt",
+            "Equity": "Stockholders' Equity",
+        },
+    ),
+    "Cash Flow": (
+        CF_ROW,
+        {
+            "CFO": "Cash from Operations",
+            "FCF": "Free Cash Flow",
+            "Bridge Check": "Balance Sheet Cash - Ending Cash",
+        },
+    ),
+    "Valuation": (
+        VAL_ROW,
+        {
+            "EV": "Enterprise Value",
+            "Price": "DCF Value per Share ($)",
+            "Exit Price": "Exit Multiple Value per Share ($)",
+        },
+    ),
 }
 
 # Rows that hold text, a separator or nothing in the forecast columns.
-NOT_A_FORECAST_ROW = {"title", "unit_note", "col_headers", "margin_header", "check_header",
-                      "bridge_header", "credit_header", "note", "LTM Revenue"}
+NOT_A_FORECAST_ROW = {
+    "title",
+    "unit_note",
+    "col_headers",
+    "margin_header",
+    "check_header",
+    "bridge_header",
+    "credit_header",
+    "note",
+    "LTM Revenue",
+}
 
 PASS = "\033[32mPASS\033[0m"
 FAIL = "\033[31mFAIL\033[0m"
@@ -119,6 +150,7 @@ def check(passed: bool, name: str, detail: str = "") -> bool:
 # ---------------------------------------------------------------------------
 # Lookups by label
 # ---------------------------------------------------------------------------
+
 
 def row_of(ws, label: str) -> int:
     """Row whose column A holds this label, ignoring indentation."""
@@ -157,6 +189,7 @@ def is_formula(cell) -> bool:
 # FILES
 # ---------------------------------------------------------------------------
 
+
 def check_files(path: Path) -> dict[str, pd.DataFrame]:
     """Files exist and the manifest matches them. Returns the CSVs it could load."""
     logger.info("\n── Files ──")
@@ -170,19 +203,26 @@ def check_files(path: Path) -> dict[str, pd.DataFrame]:
     if check(manifest_path.exists(), "Manifest present", "Run make transform"):
         statements = json.loads(manifest_path.read_text()).get("statements", {})
         for key, df in frames.items():
-            check(list(df.columns) == statements.get(key, {}).get("periods"),
-                  f"Manifest periods match the {CSVS[key][1]} CSV", "Re-run make transform")
+            check(
+                list(df.columns) == statements.get(key, {}).get("periods"),
+                f"Manifest periods match the {CSVS[key][1]} CSV",
+                "Re-run make transform",
+            )
     for key in ("BS", "CF"):
         if key in frames and "IS" in frames:
             extra = [p for p in frames[key].columns if p not in frames["IS"].columns]
-            check(not extra, f"{CSVS[key][1]} periods are a subset of the Income Statement's",
-                  f"Extra: {extra}")
+            check(
+                not extra,
+                f"{CSVS[key][1]} periods are a subset of the Income Statement's",
+                f"Extra: {extra}",
+            )
     return frames
 
 
 # ---------------------------------------------------------------------------
 # DATA
 # ---------------------------------------------------------------------------
+
 
 def check_data(frames: dict[str, pd.DataFrame]) -> None:
     """The actuals are complete where they must be and obey the accounting identities."""
@@ -205,19 +245,29 @@ def check_data(frames: dict[str, pd.DataFrame]) -> None:
     off = gaps((inc.loc[segments].sum(skipna=False) - inc.loc["Total Revenue"]).dropna())
     check(not off, "Revenue segments add up to Total Revenue (±$1M)", f"Off by: {off}")
 
-    off = gaps((cash.loc["Cash from Operations"] - cash.loc["Capital Expenditures"]
-                - cash.loc["Free Cash Flow"]).dropna())
+    off = gaps(
+        (
+            cash.loc["Cash from Operations"]
+            - cash.loc["Capital Expenditures"]
+            - cash.loc["Free Cash Flow"]
+        ).dropna()
+    )
     check(not off, "FCF = CFO - Capex in every quarter (±$1M)", f"Off by: {off}")
 
     off = gaps((inc.loc["Net Income", shared] - cash.loc["Net Income", shared]).dropna())
-    check(not off, "Net Income ties between Income Statement and Cash Flow (±$1M)", f"Off by: {off}")
+    check(
+        not off, "Net Income ties between Income Statement and Cash Flow (±$1M)", f"Off by: {off}"
+    )
     equity = bal.loc["Stockholders' Equity"].dropna()
-    check((equity > 0).all(), "Stockholders' Equity is positive", f"{equity[equity <= 0].to_dict()}")
+    check(
+        (equity > 0).all(), "Stockholders' Equity is positive", f"{equity[equity <= 0].to_dict()}"
+    )
 
 
 # ---------------------------------------------------------------------------
 # STRUCTURE
 # ---------------------------------------------------------------------------
+
 
 def _valuation_formula_cells() -> list[str]:
     """Every cell of the Valuation sheet that must be a formula."""
@@ -245,34 +295,65 @@ def check_structure(wb, flagged: list[tuple[str, str, str]]) -> None:
 
     for sheet, (layout, labels) in EXPECTED_LABELS.items():
         ws = wb[sheet]
-        wrong = {layout[k]: ws.cell(row=layout[k], column=1).value for k, label in labels.items()
-                 if str(ws.cell(row=layout[k], column=1).value or "").strip() != label}
+        wrong = {
+            layout[k]: ws.cell(row=layout[k], column=1).value
+            for k, label in labels.items()
+            if str(ws.cell(row=layout[k], column=1).value or "").strip() != label
+        }
         check(not wrong, f"{sheet} row labels are where the layout says", f"Found instead: {wrong}")
 
-    for sheet, layout in (("Income Statement", IS_ROW), ("Balance Sheet", BS_ROW), ("Cash Flow", CF_ROW)):
+    for sheet, layout in (
+        ("Income Statement", IS_ROW),
+        ("Balance Sheet", BS_ROW),
+        ("Cash Flow", CF_ROW),
+    ):
         ws = wb[sheet]
-        rows = [r for k, r in layout.items()
-                if k not in NOT_A_FORECAST_ROW and not k.startswith("sep")]
-        bad = [c.coordinate for year in FCST_YEARS for r in rows
-               if not is_formula(c := ws.cell(row=r, column=col_of(ws, year)))]
-        check(not bad, f"{sheet}: every forecast cell is a formula",
-              f"{len(bad)} blank or typed-in: {bad[:6]}")
+        rows = [
+            r for k, r in layout.items() if k not in NOT_A_FORECAST_ROW and not k.startswith("sep")
+        ]
+        bad = [
+            c.coordinate
+            for year in FCST_YEARS
+            for r in rows
+            if not is_formula(c := ws.cell(row=r, column=col_of(ws, year)))
+        ]
+        check(
+            not bad,
+            f"{sheet}: every forecast cell is a formula",
+            f"{len(bad)} blank or typed-in: {bad[:6]}",
+        )
 
     ws = wb["Valuation"]
     bad = [a for a in _valuation_formula_cells() if not is_formula(ws[a])]
-    check(not bad, "Valuation: the whole DCF, exit and grid block is formulas",
-          f"{len(bad)} blank or typed-in: {bad[:6]}")
+    check(
+        not bad,
+        "Valuation: the whole DCF, exit and grid block is formulas",
+        f"{len(bad)} blank or typed-in: {bad[:6]}",
+    )
     ws = wb["Sensitivity Analysis"]
     bad = [a for row in SENS_ROW.values() for a in _table_cells(row) if not is_formula(ws[a])]
-    check(not bad, "Sensitivity Analysis: all axes and table cells are formulas",
-          f"{len(bad)} blank or typed-in: {bad[:6]}")
+    check(
+        not bad,
+        "Sensitivity Analysis: all axes and table cells are formulas",
+        f"{len(bad)} blank or typed-in: {bad[:6]}",
+    )
 
     ws = wb["Income Statement"]
-    unlinked = [f"{label} {year}" for year in FCST_YEARS
-                for label in ("Transaction-based Revenue", "Net Interest Revenue", "Other Revenue",
-                              "Operating Expenses (ex. SBC)", "Stock-Based Compensation")
-                if "Assumptions!" not in str(ws.cell(row_of(ws, label), col_of(ws, year)).value)]
-    check(not unlinked, "Revenue and cost forecasts link to the Assumptions sheet", f"{unlinked[:6]}")
+    unlinked = [
+        f"{label} {year}"
+        for year in FCST_YEARS
+        for label in (
+            "Transaction-based Revenue",
+            "Net Interest Revenue",
+            "Other Revenue",
+            "Operating Expenses (ex. SBC)",
+            "Stock-Based Compensation",
+        )
+        if "Assumptions!" not in str(ws.cell(row_of(ws, label), col_of(ws, year)).value)
+    ]
+    check(
+        not unlinked, "Revenue and cost forecasts link to the Assumptions sheet", f"{unlinked[:6]}"
+    )
 
     ws = wb["Assumptions"]
     rows_by_key = assumption_rows()
@@ -284,7 +365,9 @@ def check_structure(wb, flagged: list[tuple[str, str, str]]) -> None:
             problems.append(f"A{row} should be '{label_by_key[key].strip()}'")
         elif isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
             problems.append(f"{key}={v} (allowed {low} to {high})")
-    wacc, growth = (ws.cell(row=rows_by_key[k], column=2).value for k in ("wacc", "terminal_growth"))
+    wacc, growth = (
+        ws.cell(row=rows_by_key[k], column=2).value for k in ("wacc", "terminal_growth")
+    )
     if isinstance(wacc, (int, float)) and isinstance(growth, (int, float)) and wacc <= growth:
         problems.append("WACC must be above terminal growth")
     check(not problems, "Every assumption is a number within bounds", "; ".join(problems[:4]))
@@ -294,20 +377,28 @@ def check_structure(wb, flagged: list[tuple[str, str, str]]) -> None:
         ws = wb[sheet]
         if ws.cell(row_of(ws, line), col_of(ws, period)).comment is None:
             unmarked.append(f"{line} {period}")
-    check(not unmarked, "Estimated and carried-forward cells are marked in the workbook",
-          f"Not marked: {unmarked}")
+    check(
+        not unmarked,
+        "Estimated and carried-forward cells are marked in the workbook",
+        f"Not marked: {unmarked}",
+    )
 
 
 # ---------------------------------------------------------------------------
 # VALUES
 # ---------------------------------------------------------------------------
 
+
 def check_values(wb) -> None:
     """Checks on calculated numbers. wb is a recalculated workbook read with data_only."""
     logger.info("\n── Recalculated values ──")
-    errors = [f"{ws.title}!{c.coordinate}={c.value}" for ws in wb.worksheets
-              for row in ws.iter_rows() for c in row
-              if c.data_type == "e" or (isinstance(c.value, str) and c.value.startswith(("#", "Err:")))]
+    errors = [
+        f"{ws.title}!{c.coordinate}={c.value}"
+        for ws in wb.worksheets
+        for row in ws.iter_rows()
+        for c in row
+        if c.data_type == "e" or (isinstance(c.value, str) and c.value.startswith(("#", "Err:")))
+    ]
     check(not errors, "No error cells", f"{len(errors)} found: {errors[:5]}")
 
     for name, test in (
@@ -317,7 +408,10 @@ def check_values(wb) -> None:
         ("Equity grows by net income + SBC (±$1M)", _equity_roll),
         ("DCF and exit values match an independent calculation", _valuation),
         ("Headline DCF = center of the WACC x growth grid", _grid_center),
-        ("Sensitivity centers = FCF, net income and revenue on the statements", _sensitivity_centers),
+        (
+            "Sensitivity centers = FCF, net income and revenue on the statements",
+            _sensitivity_centers,
+        ),
         ("Historical quarters add up to the reported full years (±$1M)", _annual_ties),
         ("Every check on the Assumptions sheet passes", _sheet_checks),
     ):
@@ -331,14 +425,19 @@ def check_values(wb) -> None:
 def _income_statement(wb) -> list[str]:
     ws, out = wb["Income Statement"], []
     for year in FCST_YEARS:
+
         def v(label: str) -> float:
             return value(ws, label, year)
+
         revenue = v("Transaction-based Revenue") + v("Net Interest Revenue") + v("Other Revenue")
         operating = revenue - v("Operating Expenses (ex. SBC)") - v("Stock-Based Compensation")
         net = operating + v("Other Income") - v("Tax Expense")
-        for label, expected in (("Total Revenue", revenue), ("Operating Income", operating),
-                                ("Net Income", net),
-                                ("Diluted EPS ($)", net / v("Diluted Shares (millions)"))):
+        for label, expected in (
+            ("Total Revenue", revenue),
+            ("Operating Income", operating),
+            ("Net Income", net),
+            ("Diluted EPS ($)", net / v("Diluted Shares (millions)")),
+        ):
             if abs(v(label) - expected) > 0.01:
                 out.append(f"{label} {year} is {v(label):,.2f}, parts give {expected:,.2f}")
     return out
@@ -347,11 +446,24 @@ def _income_statement(wb) -> list[str]:
 def _balance_sheet(wb) -> list[str]:
     ws, out = wb["Balance Sheet"], []
     for year in FCST_YEARS:
-        gap = sum(value(ws, a, year) for a in (
-            "Cash & Cash Equivalents", "Restricted Cash", "Receivables from Brokers", "Net Other Assets"))
-        gap -= sum(value(ws, x, year) for x in (
-            "Accounts Payable & Accrued", "Securities Loaned (customer collateral)", "Corporate Debt",
-            "Stockholders' Equity"))
+        gap = sum(
+            value(ws, a, year)
+            for a in (
+                "Cash & Cash Equivalents",
+                "Restricted Cash",
+                "Receivables from Brokers",
+                "Net Other Assets",
+            )
+        )
+        gap -= sum(
+            value(ws, x, year)
+            for x in (
+                "Accounts Payable & Accrued",
+                "Securities Loaned (customer collateral)",
+                "Corporate Debt",
+                "Stockholders' Equity",
+            )
+        )
         if abs(gap) > TOLERANCE:
             out.append(f"{year} is off by {gap:,.1f}")
     return out
@@ -360,10 +472,16 @@ def _balance_sheet(wb) -> list[str]:
 def _cash_tie(wb) -> list[str]:
     bs, cf, out = wb["Balance Sheet"], wb["Cash Flow"], []
     for prev, year in zip([OPENING, *FCST_YEARS], FCST_YEARS):
-        ending = (value(bs, "Cash & Cash Equivalents", prev) + value(cf, "Free Cash Flow", year)
-                  + value(bs, "Corporate Debt", year) - value(bs, "Corporate Debt", prev))
-        for found in (value(bs, "Cash & Cash Equivalents", year),
-                      value(cf, "Ending Cash (beginning + FCF + borrowing)", year)):
+        ending = (
+            value(bs, "Cash & Cash Equivalents", prev)
+            + value(cf, "Free Cash Flow", year)
+            + value(bs, "Corporate Debt", year)
+            - value(bs, "Corporate Debt", prev)
+        )
+        for found in (
+            value(bs, "Cash & Cash Equivalents", year),
+            value(cf, "Ending Cash (beginning + FCF + borrowing)", year),
+        ):
             if abs(found - ending) > TOLERANCE:
                 out.append(f"{year}: {found:,.1f} vs {ending:,.1f}")
     return out
@@ -372,8 +490,12 @@ def _cash_tie(wb) -> list[str]:
 def _equity_roll(wb) -> list[str]:
     bs, inc, out = wb["Balance Sheet"], wb["Income Statement"], []
     for prev, year in zip([OPENING, *FCST_YEARS], FCST_YEARS):
-        gap = (value(bs, "Stockholders' Equity", year) - value(bs, "Stockholders' Equity", prev)
-               - value(inc, "Net Income", year) - value(inc, "Stock-Based Compensation", year))
+        gap = (
+            value(bs, "Stockholders' Equity", year)
+            - value(bs, "Stockholders' Equity", prev)
+            - value(inc, "Net Income", year)
+            - value(inc, "Stock-Based Compensation", year)
+        )
         if abs(gap) > TOLERANCE:
             out.append(f"{year} is off by {gap:,.1f}")
     return out
@@ -381,13 +503,17 @@ def _equity_roll(wb) -> list[str]:
 
 def _valuation(wb) -> list[str]:
     """Redo the DCF and exit maths from the statement sheets and compare."""
-    assume, inc, bs, cf, val = (wb[s] for s in (
-        "Assumptions", "Income Statement", "Balance Sheet", "Cash Flow", "Valuation"))
+    assume, inc, bs, cf, val = (
+        wb[s]
+        for s in ("Assumptions", "Income Statement", "Balance Sheet", "Cash Flow", "Valuation")
+    )
     a = {k: number(assume, r, 2) for k, r in assumption_rows().items()}
     last = FCST_YEARS[-1]
     fcf = [value(cf, "Free Cash Flow", y) for y in FCST_YEARS]
     sbc = [value(inc, "Stock-Based Compensation", y) for y in FCST_YEARS]
-    da, capex = (value(cf, x, last) for x in ("Depreciation & Amortization", "Capital Expenditures"))
+    da, capex = (
+        value(cf, x, last) for x in ("Depreciation & Amortization", "Capital Expenditures")
+    )
     net_debt = value(bs, "Corporate Debt", OPENING) - value(bs, "Cash & Cash Equivalents", OPENING)
     wacc, growth, shares = a["wacc"], a["terminal_growth"], a["shares_diluted"]
     periods = [i + 1 - 0.5 * a["mid_year"] for i in range(len(FCST_YEARS))]
@@ -405,12 +531,17 @@ def _valuation(wb) -> list[str]:
         "DCF, SBC added back (headline)": (pv + pv_tv - net_debt) / shares,
         "DCF, SBC as a cost": (pv_cost + pv_tv_cost - net_debt) / shares,
         "Exit EV / EBITDA": (ebitda * a["exit_ebitda_mult"] / exit_factor + pv - net_debt) / shares,
-        "Exit EV / Revenue": (value(inc, "Total Revenue", last) * a["exit_rev_mult"] / exit_factor
-                              + pv - net_debt) / shares,
+        "Exit EV / Revenue": (
+            value(inc, "Total Revenue", last) * a["exit_rev_mult"] / exit_factor + pv - net_debt
+        )
+        / shares,
     }
     found = {label: number(val, row_of(val, label), 2) for label in expected}
-    out = [f"{k} shows {found[k]:,.2f}, should be {v:,.2f}"
-           for k, v in expected.items() if abs(found[k] - v) > PRICE_TOLERANCE]
+    out = [
+        f"{k} shows {found[k]:,.2f}, should be {v:,.2f}"
+        for k, v in expected.items()
+        if abs(found[k] - v) > PRICE_TOLERANCE
+    ]
     share = number(val, row_of(val, "Terminal Value % of Enterprise Value"), 2)
     if abs(share - pv_tv / (pv + pv_tv)) > 1e-4:
         out.append(f"terminal value share shows {share:.1%}")
@@ -421,18 +552,26 @@ def _grid_center(wb) -> list[str]:
     ws = wb["Valuation"]
     axis = VAL_ROW["grid_hdr"]
     headline, center = number(ws, row_of(ws, "DCF Value per Share ($)"), 2), number(ws, axis + 3, 4)
-    return ([] if abs(headline - center) <= PRICE_TOLERANCE
-            else [f"headline {headline:,.2f}, center {center:,.2f}"])
+    return (
+        []
+        if abs(headline - center) <= PRICE_TOLERANCE
+        else [f"headline {headline:,.2f}, center {center:,.2f}"]
+    )
 
 
 def _sensitivity_centers(wb) -> list[str]:
     ws, year = wb["Sensitivity Analysis"], FCST_YEARS[0]
-    targets = {"FCF": value(wb["Cash Flow"], "Free Cash Flow", year),
-               "Net Income": value(wb["Income Statement"], "Net Income", year),
-               "Total Revenue": value(wb["Income Statement"], "Total Revenue", year)}
+    targets = {
+        "FCF": value(wb["Cash Flow"], "Free Cash Flow", year),
+        "Net Income": value(wb["Income Statement"], "Net Income", year),
+        "Total Revenue": value(wb["Income Statement"], "Total Revenue", year),
+    }
     centers = {k: number(ws, row + 3, 4) for k, row in SENS_ROW.items()}
-    return [f"{k}: table {centers[k]:,.1f}, statement {v:,.1f}"
-            for k, v in targets.items() if abs(centers[k] - v) > 0.01]
+    return [
+        f"{k}: table {centers[k]:,.1f}, statement {v:,.1f}"
+        for k, v in targets.items()
+        if abs(centers[k] - v) > 0.01
+    ]
 
 
 def _annual_ties(wb) -> list[str]:
@@ -442,7 +581,11 @@ def _annual_ties(wb) -> list[str]:
         quarters = [f"Q{q} {year}" for q in (1, 2, 3, 4)]
         for line, expected in lines.items():
             ws = wb["Income Statement"]
-            if line in ("Depreciation & Amortization", "Cash from Operations", "Capital Expenditures"):
+            if line in (
+                "Depreciation & Amortization",
+                "Cash from Operations",
+                "Capital Expenditures",
+            ):
                 ws = wb["Cash Flow"]
             headers = [c.value for c in ws[3]]
             if not all(q in headers for q in quarters):
@@ -470,6 +613,7 @@ def _sheet_checks(wb) -> list[str]:
 # Entry points
 # ---------------------------------------------------------------------------
 
+
 def validate(path: Path) -> bool:
     """Run every check on a workbook. Returns True if all of them passed."""
     results.clear()
@@ -480,11 +624,16 @@ def validate(path: Path) -> bool:
         flagged = []
         manifest = DATA_DIR / "manifest.json"
         if manifest.exists():
-            display = {"Receivables": "Receivables from Brokers", "Payables": "Accounts Payable & Accrued",
-                       "Securities Loaned": "Securities Loaned (customer collateral)"}
+            display = {
+                "Receivables": "Receivables from Brokers",
+                "Payables": "Accounts Payable & Accrued",
+                "Securities Loaned": "Securities Loaned (customer collateral)",
+            }
             for key, entry in json.loads(manifest.read_text()).get("statements", {}).items():
-                flagged += [(CSVS[key][1], display.get(c["line"], c["line"]), c["period"])
-                            for c in entry.get("filled_cells", [])]
+                flagged += [
+                    (CSVS[key][1], display.get(c["line"], c["line"]), c["period"])
+                    for c in entry.get("filled_cells", [])
+                ]
         wb = load_workbook(path)
         check_structure(wb, flagged)
         wb.close()
@@ -496,15 +645,19 @@ def validate(path: Path) -> bool:
                 if recalc_required():
                     check(False, "Workbook recalculates in LibreOffice", str(exc))
                 else:
-                    logger.warning("\n── Recalculated values ──\n  SKIPPED: %s. "
-                                   "The numbers were not checked.", exc)
+                    logger.warning(
+                        "\n── Recalculated values ──\n  SKIPPED: %s. The numbers were not checked.",
+                        exc,
+                    )
             else:
                 check_values(calculated)
                 calculated.close()
 
     failed = [(name, detail) for ok, name, detail in results if not ok]
-    print(f"\n  {len(results) - len(failed)}/{len(results)} checks passed"
-          + (f", {len(failed)} FAILED" if failed else ""))
+    print(
+        f"\n  {len(results) - len(failed)}/{len(results)} checks passed"
+        + (f", {len(failed)} FAILED" if failed else "")
+    )
     for name, detail in failed:
         print(f"    ✗ {name}" + (f": {detail}" if detail else ""))
     return not failed

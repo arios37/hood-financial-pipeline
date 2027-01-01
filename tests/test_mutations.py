@@ -31,7 +31,12 @@ def wild_assumptions(wb):
 
 
 def typed_in_forecast(wb):
-    for label in ("Total Operating Expenses", "Operating Income", "Other Income", "Diluted EPS ($)"):
+    for label in (
+        "Total Operating Expenses",
+        "Operating Income",
+        "Other Income",
+        "Diluted EPS ($)",
+    ):
         for cell in cells(wb, "Income Statement", label):
             cell.value = 12345
 
@@ -72,7 +77,9 @@ def costs_counted_twice(wb):
 def collateral_in_net_debt(wb):
     """And the third: securities loaned treated as corporate debt."""
     cell = wb["Valuation"][f"B{VAL_ROW['Net Debt']}"]
-    cell.value = cell.value.replace(str(BS_ROW["Corporate Debt"]), str(BS_ROW["Securities Loaned"]), 1)
+    cell.value = cell.value.replace(
+        str(BS_ROW["Corporate Debt"]), str(BS_ROW["Securities Loaned"]), 1
+    )
 
 
 def equity_without_sbc(wb):
@@ -86,7 +93,9 @@ def grid_axis_typed_in(wb):
 
 def sensitivity_table_drops_working_capital(wb):
     ws = wb["Sensitivity Analysis"]
-    for row in ws.iter_rows(min_row=SENS_ROW["FCF"] + 1, max_row=SENS_ROW["FCF"] + 5, min_col=2, max_col=6):
+    for row in ws.iter_rows(
+        min_row=SENS_ROW["FCF"] + 1, max_row=SENS_ROW["FCF"] + 5, min_col=2, max_col=6
+    ):
         for cell in row:
             cell.value += "+100"
 
@@ -97,9 +106,18 @@ def wrong_quarter_in_actuals(wb):
 
 
 MUTATIONS = [
-    wild_assumptions, typed_in_forecast, valuation_erased, error_cells, integrity_checks_overwritten,
-    terminal_value_from_empty_cell, costs_counted_twice, collateral_in_net_debt, equity_without_sbc,
-    grid_axis_typed_in, sensitivity_table_drops_working_capital, wrong_quarter_in_actuals,
+    wild_assumptions,
+    typed_in_forecast,
+    valuation_erased,
+    error_cells,
+    integrity_checks_overwritten,
+    terminal_value_from_empty_cell,
+    costs_counted_twice,
+    collateral_in_net_debt,
+    equity_without_sbc,
+    grid_axis_typed_in,
+    sensitivity_table_drops_working_capital,
+    wrong_quarter_in_actuals,
 ]
 
 
@@ -123,11 +141,17 @@ def test_validator_catches(built, soffice, tmp_path, mutate):
 
 def test_a_user_can_change_inputs_and_still_pass(built, soffice, tmp_path):
     """Loss-making years with a high cash floor: no tax, and debt has to be drawn."""
+
     def stress(wb):
         rows = assumption_rows()
-        for key, v in (("opex_pct_y1", 1.0), ("opex_pct_y2", 1.0), ("min_cash", 5000.0),
-                       ("mid_year", 0.0)):
+        for key, v in (
+            ("opex_pct_y1", 1.0),
+            ("opex_pct_y2", 1.0),
+            ("min_cash", 5000.0),
+            ("mid_year", 0.0),
+        ):
             wb["Assumptions"].cell(rows[key], 2).value = v
+
     assert run(stress, built["base"], tmp_path) == []
 
 

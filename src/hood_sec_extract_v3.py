@@ -129,9 +129,10 @@ PAUSE_S = 0.35
 # HTTP Request Helpers (with retry & rate-limiting)
 # ---------------------------------------------------------------------------
 
+
 def _retry_sleep(attempt: int) -> None:
     """Exponential backoff: sleep proportional to attempt number, capped at 30s."""
-    time.sleep(min(1.25 * (2 ** attempt), 30.0))
+    time.sleep(min(1.25 * (2**attempt), 30.0))
 
 
 def get_json(url: str) -> dict:
@@ -219,6 +220,7 @@ def download_file(url: str, out_path: str) -> None:
 # Ticker-to-CIK Resolution
 # ---------------------------------------------------------------------------
 
+
 def get_cik_from_ticker(ticker: str) -> str:
     """Resolve a stock ticker symbol to its SEC CIK identifier.
 
@@ -282,6 +284,7 @@ def get_cik_from_ticker(ticker: str) -> str:
 # SEC Submissions API: Recent 10-Q Filings
 # ---------------------------------------------------------------------------
 
+
 def get_last_10q_accessions(cik10: str, n: int) -> List[Tuple[str, str]]:
     """Retrieve the N most recent 10-Q accession numbers and report dates.
 
@@ -324,6 +327,7 @@ def get_last_10q_accessions(cik10: str, n: int) -> List[Tuple[str, str]]:
 # ---------------------------------------------------------------------------
 # SEC EDGAR Archive Helpers: File Listing & Locating
 # ---------------------------------------------------------------------------
+
 
 def accession_base(cik10: str, accn: str) -> str:
     """Construct the base URL for an EDGAR accession.
@@ -444,6 +448,7 @@ def find_filing_summary_url(cik10: str, accn: str) -> Optional[str]:
 # Statement Parsing: XLSX and HTML Extraction
 # ---------------------------------------------------------------------------
 
+
 def normalize(s: str) -> str:
     """Lowercase s, collapse runs of whitespace to a single space, and strip.
 
@@ -485,7 +490,11 @@ def best_sheet_name(sheet_names: List[str], kind: str) -> Optional[str]:
     negatives = {"is": ["income taxes"], "bs": [], "cf": []}
 
     if kind == "is":
-        strong = ["statements of operations", "statement of operations", "consolidated statements of operations"]
+        strong = [
+            "statements of operations",
+            "statement of operations",
+            "consolidated statements of operations",
+        ]
         medium = ["operations", "income statement", "statements of income"]
         weak = ["income"]
     elif kind == "bs":
@@ -493,7 +502,11 @@ def best_sheet_name(sheet_names: List[str], kind: str) -> Optional[str]:
         medium = ["financial position"]
         weak = ["balance"]
     else:
-        strong = ["statements of cash flows", "statement of cash flows", "consolidated statements of cash flows"]
+        strong = [
+            "statements of cash flows",
+            "statement of cash flows",
+            "consolidated statements of cash flows",
+        ]
         medium = ["cash flows", "cash flow"]
         weak = ["cash"]
 
@@ -595,7 +608,9 @@ def extract_statement_from_xlsx(xlsx_path: str, kind: str) -> pd.DataFrame:
                 last_err = e
                 continue
 
-    raise RuntimeError(f"Failed to parse usable statement from {xlsx_path} kind={kind}. Last error: {last_err}")
+    raise RuntimeError(
+        f"Failed to parse usable statement from {xlsx_path} kind={kind}. Last error: {last_err}"
+    )
 
 
 def parse_statement_html(url: str) -> pd.DataFrame:
@@ -728,6 +743,7 @@ def filing_summary_statement_urls(cik10: str, accn: str) -> Dict[str, str]:
 # Line Item Matching from Parsed Statements
 # ---------------------------------------------------------------------------
 
+
 def pick_lines(stmt: pd.DataFrame, wanted: Dict[str, List[str]]) -> Dict[str, Optional[float]]:
     """Extract specific line items from a statement using regex patterns.
 
@@ -771,6 +787,7 @@ def pick_lines(stmt: pd.DataFrame, wanted: Dict[str, List[str]]) -> Dict[str, Op
 # ---------------------------------------------------------------------------
 # CompanyFacts (XBRL Concepts) Extraction Helpers
 # ---------------------------------------------------------------------------
+
 
 def get_companyfacts(cik10: str) -> dict:
     """Fetch the full CompanyFacts JSON from the SEC XBRL API.
@@ -903,8 +920,7 @@ def coalesce_tags_by_end(
     """
     merged = None
     for tag in tags:
-        s = extract_fact_all(companyfacts, tag, taxonomy=taxonomy, unit=unit,
-                             ytd_only=ytd_only)
+        s = extract_fact_all(companyfacts, tag, taxonomy=taxonomy, unit=unit, ytd_only=ytd_only)
         merged = s if merged is None else merged.merge(s, on="end", how="outer")
 
     if merged is None or merged.empty:
@@ -912,7 +928,9 @@ def coalesce_tags_by_end(
 
     merged = merged.sort_values("end")
     tag_cols = [t for t in tags if t in merged.columns]
-    merged["value"] = merged[tag_cols].apply(pd.to_numeric, errors="coerce").bfill(axis=1).iloc[:, 0]
+    merged["value"] = (
+        merged[tag_cols].apply(pd.to_numeric, errors="coerce").bfill(axis=1).iloc[:, 0]
+    )
     return merged[["end", "value"]]
 
 
@@ -1012,7 +1030,7 @@ def parse_revenue_disagg_sheet(df: pd.DataFrame) -> dict:
          "Other Revenue": val} in raw dollars (× 1,000,000 from millions).
         Missing values are omitted from the dict.
     """
-    COL = 1   # current-period 3-month column (0-indexed; column 1 = 2nd column)
+    COL = 1  # current-period 3-month column (0-indexed; column 1 = 2nd column)
 
     results: dict = {}
     last_section_header: Optional[str] = None
@@ -1033,10 +1051,9 @@ def parse_revenue_disagg_sheet(df: pd.DataFrame) -> dict:
                 pass
 
         # Section headers (no numeric value expected)
-        if label in ("Transaction-based revenues", "Other revenues",
-                     "Net interest revenues"):
+        if label in ("Transaction-based revenues", "Other revenues", "Net interest revenues"):
             last_section_header = label
-            last_section_row    = i
+            last_section_row = i
             continue
 
         # Named totals (direct match)
@@ -1051,8 +1068,7 @@ def parse_revenue_disagg_sheet(df: pd.DataFrame) -> dict:
         # Generic "Total ..." rows: interpret by the section header that preceded them
         # (must be within 3 rows to distinguish section totals from sub-item totals)
         is_total_row = (
-            "Total transaction-based revenues" in label
-            or "Total other revenues" in label
+            "Total transaction-based revenues" in label or "Total other revenues" in label
         )
         if is_total_row and val is not None and last_section_header is not None:
             distance = i - last_section_row
@@ -1061,13 +1077,15 @@ def parse_revenue_disagg_sheet(df: pd.DataFrame) -> dict:
                     results["Transaction-based Revenue"] = val * 1_000_000
                 elif last_section_header == "Other revenues":
                     results["Other Revenue"] = val * 1_000_000
-                last_section_header = None   # consumed; don't match sub-items
+                last_section_header = None  # consumed; don't match sub-items
 
     # Fallback: derive "Other Revenue" as residual if not directly found
-    if ("Other Revenue" not in results
-            and "Transaction-based Revenue" in results
-            and "Net Interest Revenue" in results
-            and "_Total Revenue Check" in results):
+    if (
+        "Other Revenue" not in results
+        and "Transaction-based Revenue" in results
+        and "Net Interest Revenue" in results
+        and "_Total Revenue Check" in results
+    ):
         residual = (
             results["_Total Revenue Check"]
             - results["Transaction-based Revenue"]
@@ -1106,6 +1124,7 @@ def _find_revenue_disagg_htm_url(cik10: str, accn: str) -> Optional[str]:
     """
     try:
         import xml.etree.ElementTree as ET
+
         base = accession_base(cik10, accn)
         xml_text = get_text(f"{base}/FilingSummary.xml")
         root = ET.fromstring(xml_text)
@@ -1120,7 +1139,13 @@ def _find_revenue_disagg_htm_url(cik10: str, accn: str) -> Optional[str]:
             if "revenue" in name and "disaggregat" in name and "details" in name:
                 return f"{base}/{file_el.text}"
     except (AttributeError, ValueError) as e:
-        logger.debug("  [REV SEGMENTS] Could not parse FilingSummary.xml for %s/%s: %s: %s", cik10, accn, type(e).__name__, e)
+        logger.debug(
+            "  [REV SEGMENTS] Could not parse FilingSummary.xml for %s/%s: %s: %s",
+            cik10,
+            accn,
+            type(e).__name__,
+            e,
+        )
     return None
 
 
@@ -1151,6 +1176,7 @@ def _parse_revenue_disagg_htm(html: str) -> dict:
     is preferred.
     """
     import re as _re
+
     text = _re.sub(r"<[^>]+>", " ", html)
     text = _re.sub(r"&#160;", " ", text)
     text = _re.sub(r"\s+", " ", text)
@@ -1166,7 +1192,7 @@ def _parse_revenue_disagg_htm(html: str) -> dict:
         if not m:
             return None
         raw = m.group(2).replace(",", "")
-        val = float(raw) * 1_000_000   # $ in millions → raw dollars
+        val = float(raw) * 1_000_000  # $ in millions → raw dollars
         return -val if m.group(1) else val
 
     ni = _first_num(r"Total net interest revenues")
@@ -1221,8 +1247,8 @@ def extract_revenue_segments(
     """
     empty = {
         "Transaction-based Revenue": None,
-        "Net Interest Revenue":      None,
-        "Other Revenue":             None,
+        "Net Interest Revenue": None,
+        "Other Revenue": None,
     }
 
     # --- Primary: XLSX path ---
@@ -1230,6 +1256,7 @@ def extract_revenue_segments(
     if os.path.exists(xlsx_path):
         try:
             import openpyxl as _openpyxl  # noqa: F401 (ensure it's available)
+
             with pd.ExcelFile(xlsx_path, engine="openpyxl") as xl:
                 sheet_name = _find_revenue_disagg_sheet(xl)
                 if sheet_name:
@@ -1237,8 +1264,12 @@ def extract_revenue_segments(
                     segs = parse_revenue_disagg_sheet(df)
                     return {k: segs.get(k) for k in empty}
         except (OSError, ValueError, KeyError) as e:
-            logger.warning("  [REV SEGMENTS] Could not parse %s: %s: %s — falling back to HTML",
-                           xlsx_path, type(e).__name__, e)
+            logger.warning(
+                "  [REV SEGMENTS] Could not parse %s: %s: %s — falling back to HTML",
+                xlsx_path,
+                type(e).__name__,
+                e,
+            )
 
     # --- Fallback: R*.htm page from FilingSummary.xml ---
     if cik10 is None:
@@ -1254,11 +1285,15 @@ def extract_revenue_segments(
             logger.debug("  [REV SEGMENTS] Parsed from HTML R*.htm fallback (%s)", accn)
         return result
     except requests.exceptions.RequestException as e:
-        logger.debug("  [REV SEGMENTS] HTML fallback failed for %s: %s: %s", accn, type(e).__name__, e)
+        logger.debug(
+            "  [REV SEGMENTS] HTML fallback failed for %s: %s: %s", accn, type(e).__name__, e
+        )
         return empty
 
 
-def wide_from_series(df: pd.DataFrame, line_item: str, date_col: str, value_col: str, quarters: int) -> pd.DataFrame:
+def wide_from_series(
+    df: pd.DataFrame, line_item: str, date_col: str, value_col: str, quarters: int
+) -> pd.DataFrame:
     """Convert a long (date, value) series to the wide row format used by this script.
 
     Args
@@ -1329,8 +1364,9 @@ def derive_q4_from_annual(
         Columns: [end, tag], one row per quarter, sorted by end date.
     """
     empty = pd.DataFrame({"end": pd.to_datetime([]), tag: []})
-    records = (companyfacts.get("facts", {}).get(taxonomy, {})
-               .get(tag, {}).get("units", {}).get(unit, []))
+    records = (
+        companyfacts.get("facts", {}).get(taxonomy, {}).get(tag, {}).get("units", {}).get(unit, [])
+    )
     raw = pd.DataFrame(records)
     if raw.empty or "start" not in raw.columns:
         return empty
@@ -1380,6 +1416,7 @@ class LineSpec:
     unit : str
         XBRL unit ("USD", "EUR", etc.).
     """
+
     line_name: str
     preferred_tags: List[str]
     regex_fallback: Optional[str] = None
@@ -1471,9 +1508,9 @@ def build_companyfacts_statement(
         if not tag:
             s = pd.DataFrame({"quarter_end": pd.to_datetime([]), spec.line_name: []})
         else:
-            s = extract_fact_all(
-                companyfacts, tag, taxonomy=spec.taxonomy, unit=spec.unit
-            ).rename(columns={"end": "quarter_end", tag: spec.line_name})
+            s = extract_fact_all(companyfacts, tag, taxonomy=spec.taxonomy, unit=spec.unit).rename(
+                columns={"end": "quarter_end", tag: spec.line_name}
+            )
 
         merged = s if merged is None else merged.merge(s, on="quarter_end", how="outer")
 
@@ -1517,7 +1554,9 @@ def add_fcf_row(cf_tbl: pd.DataFrame, cfo_line: str, capex_line: str) -> pd.Data
     cfo = pd.to_numeric(cf.loc[cfo_line], errors="coerce")
     capex = pd.to_numeric(cf.loc[capex_line], errors="coerce")
     fcf = cfo - capex
-    row = pd.DataFrame([["Free Cash Flow"] + [fcf.get(c, None) for c in cols]], columns=["Line Item"] + cols)
+    row = pd.DataFrame(
+        [["Free Cash Flow"] + [fcf.get(c, None) for c in cols]], columns=["Line Item"] + cols
+    )
     return pd.concat([cf_tbl, row], ignore_index=True)
 
 
@@ -1525,7 +1564,10 @@ def add_fcf_row(cf_tbl: pd.DataFrame, cfo_line: str, capex_line: str) -> pd.Data
 # Main Extraction Pipelines
 # ---------------------------------------------------------------------------
 
-def run_statement_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+
+def run_statement_pipeline(
+    ticker: str, cik10: str, quarters: int
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Extract financial statements from 10-Q XLSX and FilingSummary HTML.
 
     This pipeline is statement-focused: it parses the actual 10-Q statements
@@ -1561,10 +1603,17 @@ def run_statement_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[pd.D
         "Net interest revenue": [r"\bnet interest revenues?\b"],
         # Never match generic "other" (it will pull other income/expense, OCI, etc.)
         "Other revenue": [r"\bother revenues?\b"],
-        "Total revenue": [r"\btotal (?:net )?revenues?\b", r"\btotal net revenues?\b", r"\btotal revenues?\b"],
+        "Total revenue": [
+            r"\btotal (?:net )?revenues?\b",
+            r"\btotal net revenues?\b",
+            r"\btotal revenues?\b",
+        ],
         "Operating expenses": [r"\btotal operating expenses\b", r"\boperating expenses\b"],
         # Often not a standalone statement line; may remain blank (that is OK).
-        "Stock-based compensation": [r"\bstock[- ]based compensation\b", r"\bshare[- ]based compensation\b"],
+        "Stock-based compensation": [
+            r"\bstock[- ]based compensation\b",
+            r"\bshare[- ]based compensation\b",
+        ],
         "Net income": [r"\bnet income\b", r"\bnet loss\b"],
     }
 
@@ -1573,16 +1622,32 @@ def run_statement_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[pd.D
         "Restricted cash": [r"restricted cash"],
         "Assets under custody": [r"assets under custody", r"\bauc\b", r"custody"],
         "Receivables": [r"receivables", r"receivable"],
-        "Debt": [r"long[- ]term debt", r"total debt", r"borrowings", r"notes payable", r"convertible"],
+        "Debt": [
+            r"long[- ]term debt",
+            r"total debt",
+            r"borrowings",
+            r"notes payable",
+            r"convertible",
+        ],
         "Payables": [r"accounts payable", r"payables", r"accrued"],
         "Equity": [r"total.*equity", r"stockholders.? equity", r"shareholders.? equity"],
     }
 
     wanted_cf = {
         "Net income": [r"net income", r"net loss"],
-        "Stock-based compensation": [r"stock[- ]based compensation", r"share[- ]based compensation"],
-        "Change in working capital": [r"changes? in operating assets and liabilities", r"change in working capital"],
-        "Capex": [r"purchase of property", r"payments to acquire property", r"capital expenditures"],
+        "Stock-based compensation": [
+            r"stock[- ]based compensation",
+            r"share[- ]based compensation",
+        ],
+        "Change in working capital": [
+            r"changes? in operating assets and liabilities",
+            r"change in working capital",
+        ],
+        "Capex": [
+            r"purchase of property",
+            r"payments to acquire property",
+            r"capital expenditures",
+        ],
         "CFO": [r"net cash.*operating activities"],
     }
 
@@ -1644,7 +1709,9 @@ def run_statement_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[pd.D
 
         rows_is.append({"report_date": report_date, "accession": accn, **is_vals})
         rows_bs.append({"report_date": report_date, "accession": accn, **bs_vals})
-        rows_cf.append({"report_date": report_date, "accession": accn, **cf_vals, "Free cash flow": fcf})
+        rows_cf.append(
+            {"report_date": report_date, "accession": accn, **cf_vals, "Free cash flow": fcf}
+        )
 
     df_is = pd.DataFrame(rows_is).sort_values("report_date", ascending=False)
     df_bs = pd.DataFrame(rows_bs).sort_values("report_date", ascending=False)
@@ -1652,7 +1719,9 @@ def run_statement_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[pd.D
     return df_is, df_bs, df_cf
 
 
-def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def run_companyfacts_pipeline(
+    ticker: str, cik10: str, quarters: int
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Extract financial statements from SEC CompanyFacts (XBRL).
 
     This pipeline is GAAP-focused: it extracts XBRL concepts (accounting facts)
@@ -1686,7 +1755,7 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     report_dates_10q = {rdate for _, rdate in filings_10q if rdate}
 
     logger.debug("report_dates_10q: %s", sorted(report_dates_10q))
-    drop_year_end_if_no_report_dates = (len(report_dates_10q) == 0)
+    drop_year_end_if_no_report_dates = len(report_dates_10q) == 0
 
     # --------------- SBC and D&A (year to date -> quarterly) ---------------
     # SBC and D&A come from the cash flow statement, which is year to date. Take the
@@ -1696,10 +1765,18 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
         return ytd_to_quarterly(long, tag).rename(columns={tag: label})
 
     sbc_q = _ytd_quarters("ShareBasedCompensation", "Stock-Based Compensation")
-    da_tag = next((t for t in ("DepreciationDepletionAndAmortization",
-                               "DepreciationAndAmortization",
-                               "DepreciationAmortizationAndAccretionNet")
-                   if _tag_exists(facts, t, "us-gaap")), None)
+    da_tag = next(
+        (
+            t
+            for t in (
+                "DepreciationDepletionAndAmortization",
+                "DepreciationAndAmortization",
+                "DepreciationAmortizationAndAccretionNet",
+            )
+            if _tag_exists(facts, t, "us-gaap")
+        ),
+        None,
+    )
     da_q = _ytd_quarters(da_tag, "Depreciation & Amortization") if da_tag else None
     if da_q is None:
         logger.warning("[COMPANYFACTS] No D&A tag found. The D&A row will be missing.")
@@ -1713,19 +1790,19 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     def _derive_or_empty(tag: Optional[str], label: str) -> pd.DataFrame:
         if not tag:
             return pd.DataFrame({"end": pd.to_datetime([]), label: []})
-        return derive_q4_from_annual(
-            facts, tag, taxonomy="us-gaap", unit="USD"
-        ).rename(columns={tag: label})
+        return derive_q4_from_annual(facts, tag, taxonomy="us-gaap", unit="USD").rename(
+            columns={tag: label}
+        )
 
-    rev_tag  = _resolve_is_tag(["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"])
+    rev_tag = _resolve_is_tag(["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"])
     opex_tag = _resolve_is_tag(["OperatingExpenses"])
-    ni_tag   = _resolve_is_tag(["NetIncomeLoss"])
-    tax_tag  = _resolve_is_tag(["IncomeTaxExpenseBenefit"])
+    ni_tag = _resolve_is_tag(["NetIncomeLoss"])
+    tax_tag = _resolve_is_tag(["IncomeTaxExpenseBenefit"])
 
-    rev_long  = _derive_or_empty(rev_tag,  "Total Revenue")
+    rev_long = _derive_or_empty(rev_tag, "Total Revenue")
     opex_long = _derive_or_empty(opex_tag, "Operating Expenses")
-    ni_long   = _derive_or_empty(ni_tag,   "Net Income")
-    tax_long  = _derive_or_empty(tax_tag,  "Tax Provision")
+    ni_long = _derive_or_empty(ni_tag, "Net Income")
+    tax_long = _derive_or_empty(tax_tag, "Tax Provision")
     # Share counts are 3-month averages. Q4 cannot be derived by subtraction, and the
     # 10-K does not report it, so Q4 stays blank on a live run.
     _shares_tag = "WeightedAverageNumberOfDilutedSharesOutstanding"
@@ -1734,21 +1811,21 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     )
     shares_long = shares_long[pd.to_datetime(shares_long["end"]).dt.month != 12]
 
-    _is_parts = [df for df in [rev_long, opex_long, sbc_q, tax_long, ni_long, shares_long] if not df.empty]
+    _is_parts = [
+        df for df in [rev_long, opex_long, sbc_q, tax_long, ni_long, shares_long] if not df.empty
+    ]
     _is_merged = _is_parts[0].copy() if _is_parts else pd.DataFrame(columns=["end"])
     for _part in _is_parts[1:]:
         _is_merged = _is_merged.merge(_part, on="end", how="outer")
     _is_merged = _is_merged.sort_values("end", ascending=False)
 
     if report_dates_10q:
-        _years    = {pd.Timestamp(d).year for d in report_dates_10q}
+        _years = {pd.Timestamp(d).year for d in report_dates_10q}
         _q4_dates = {f"{yr}-12-31" for yr in _years}
-        _keep     = report_dates_10q | _q4_dates
-        _is_merged = _is_merged[
-            _is_merged["end"].dt.strftime("%Y-%m-%d").isin(_keep)
-        ].copy()
+        _keep = report_dates_10q | _q4_dates
+        _is_merged = _is_merged[_is_merged["end"].dt.strftime("%Y-%m-%d").isin(_keep)].copy()
 
-    _is_merged = _is_merged.head(quarters + 4)   # +4 to accommodate added Q4 rows
+    _is_merged = _is_merged.head(quarters + 4)  # +4 to accommodate added Q4 rows
 
     if not _is_merged.empty:
         _is_wide = _is_merged.set_index("end").T
@@ -1758,36 +1835,70 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
     else:
         is_tbl = pd.DataFrame()
 
-    is_rep = pd.DataFrame([
-        {"Statement Line": "Total Revenue",           "Resolved Tag": rev_tag  or "",
-         "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
-        {"Statement Line": "Operating Expenses",      "Resolved Tag": opex_tag or "",
-         "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
-        {"Statement Line": "Stock-Based Compensation","Resolved Tag": "ShareBasedCompensation",
-         "Reason": "ytd_to_quarterly+Q4_derived",    "Taxonomy": "us-gaap", "Unit": "USD"},
-        {"Statement Line": "Tax Provision",           "Resolved Tag": tax_tag  or "",
-         "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
-        {"Statement Line": "Net Income",              "Resolved Tag": ni_tag   or "",
-         "Reason": "preferred+Q4_derived",           "Taxonomy": "us-gaap", "Unit": "USD"},
-        {"Statement Line": "Diluted Shares",          "Resolved Tag": _shares_tag,
-         "Reason": "preferred, no Q4",               "Taxonomy": "us-gaap", "Unit": "shares"},
-    ])
+    is_rep = pd.DataFrame(
+        [
+            {
+                "Statement Line": "Total Revenue",
+                "Resolved Tag": rev_tag or "",
+                "Reason": "preferred+Q4_derived",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Operating Expenses",
+                "Resolved Tag": opex_tag or "",
+                "Reason": "preferred+Q4_derived",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Stock-Based Compensation",
+                "Resolved Tag": "ShareBasedCompensation",
+                "Reason": "ytd_to_quarterly+Q4_derived",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Tax Provision",
+                "Resolved Tag": tax_tag or "",
+                "Reason": "preferred+Q4_derived",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Net Income",
+                "Resolved Tag": ni_tag or "",
+                "Reason": "preferred+Q4_derived",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Diluted Shares",
+                "Resolved Tag": _shares_tag,
+                "Reason": "preferred, no Q4",
+                "Taxonomy": "us-gaap",
+                "Unit": "shares",
+            },
+        ]
+    )
 
     # --------------- Revenue Segments from XLSX Note ---------------
     # XBRL rolls all revenue into a single Revenues tag; the segment breakdown
     # (Transaction-based, Net Interest, Other) only exists in the note schedule.
     # We parse the pre-downloaded 10-Q XLSXs and stitch the values into is_tbl.
     logger.info("[COMPANYFACTS] Extracting revenue segments from XLSX note schedules…")
-    seg_by_date: dict[str, dict] = {}   # "2025-03-31" → {seg: raw_dollar_value}
+    seg_by_date: dict[str, dict] = {}  # "2025-03-31" → {seg: raw_dollar_value}
     for accn, report_date in filings_10q:
         segs = extract_revenue_segments(accn, cik10=cik10, out_dir=out_dir)
         if any(v is not None for v in segs.values()):
             seg_by_date[report_date] = segs
-            logger.debug("  %s: Txn=%s, NI=%s, Other=%s",
-                         report_date,
-                         segs.get('Transaction-based Revenue'),
-                         segs.get('Net Interest Revenue'),
-                         segs.get('Other Revenue'))
+            logger.debug(
+                "  %s: Txn=%s, NI=%s, Other=%s",
+                report_date,
+                segs.get("Transaction-based Revenue"),
+                segs.get("Net Interest Revenue"),
+                segs.get("Other Revenue"),
+            )
         else:
             logger.debug("  %s: no segment data found in XLSX", report_date)
 
@@ -1802,10 +1913,30 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
 
     # --------------- Balance Sheet ---------------
     bs_specs = [
-        LineSpec("Cash & Equivalents", ["CashAndCashEquivalentsAtCarryingValue"], regex_fallback=r"CashAndCashEquivalents"),
-        LineSpec("Restricted Cash", ["RestrictedCashCurrent", "RestrictedCash", "RestrictedCashNoncurrent"], regex_fallback=r"RestrictedCash"),
-        LineSpec("Receivables", ["ReceivablesFromBrokersDealersAndClearingOrganizations", "ReceivablesCurrent", "ReceivablesNetCurrent"], regex_fallback=r"Receiv"),
-        LineSpec("Payables", ["AccountsPayableAndAccruedLiabilitiesCurrent", "AccountsPayableCurrent"], regex_fallback=r"Payable|Accrued"),
+        LineSpec(
+            "Cash & Equivalents",
+            ["CashAndCashEquivalentsAtCarryingValue"],
+            regex_fallback=r"CashAndCashEquivalents",
+        ),
+        LineSpec(
+            "Restricted Cash",
+            ["RestrictedCashCurrent", "RestrictedCash", "RestrictedCashNoncurrent"],
+            regex_fallback=r"RestrictedCash",
+        ),
+        LineSpec(
+            "Receivables",
+            [
+                "ReceivablesFromBrokersDealersAndClearingOrganizations",
+                "ReceivablesCurrent",
+                "ReceivablesNetCurrent",
+            ],
+            regex_fallback=r"Receiv",
+        ),
+        LineSpec(
+            "Payables",
+            ["AccountsPayableAndAccruedLiabilitiesCurrent", "AccountsPayableCurrent"],
+            regex_fallback=r"Payable|Accrued",
+        ),
         # Customer collateral owed back when loaned stock is returned. Not corporate debt.
         LineSpec("Securities Loaned", ["SecuritiesLoaned"]),
         LineSpec("Total Equity", ["StockholdersEquity"], regex_fallback=r"StockholdersEquity"),
@@ -1831,7 +1962,9 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
         ytd_only=True,
     ).rename(columns={"value": "CFO_YTD"})
     cfo_long = cfo_long.sort_values("end").reset_index(drop=True)
-    cfo_q = ytd_to_quarterly(cfo_long, "CFO_YTD").rename(columns={"CFO_YTD": "Cash From Operations (CFO)"})
+    cfo_q = ytd_to_quarterly(cfo_long, "CFO_YTD").rename(
+        columns={"CFO_YTD": "Cash From Operations (CFO)"}
+    )
 
     # Capex (coalesce candidates) (YTD -> Q)
     capex_tags = [
@@ -1845,9 +1978,13 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
         ytd_only=True,
     ).rename(columns={"value": "Capex_YTD"})
     capex_long = capex_long.sort_values("end").reset_index(drop=True)
-    capex_q = ytd_to_quarterly(capex_long, "Capex_YTD").rename(columns={"Capex_YTD": "Capex (Productive Assets)"})
+    capex_q = ytd_to_quarterly(capex_long, "Capex_YTD").rename(
+        columns={"Capex_YTD": "Capex (Productive Assets)"}
+    )
 
-    capex_q["Capex (Productive Assets)"] = pd.to_numeric(capex_q["Capex (Productive Assets)"], errors="coerce")
+    capex_q["Capex (Productive Assets)"] = pd.to_numeric(
+        capex_q["Capex (Productive Assets)"], errors="coerce"
+    )
     # Normalize to positive cash outflow (Capex is an outflow; XBRL sign conventions vary)
     capex_q["Capex (Productive Assets)"] = capex_q["Capex (Productive Assets)"].abs()
 
@@ -1864,9 +2001,9 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
 
     # Keep 10-Q report dates AND Dec 31 year-end dates (Q4 derived from 10-K annual data).
     if report_dates_10q:
-        _cf_years   = {pd.Timestamp(d).year for d in report_dates_10q}
+        _cf_years = {pd.Timestamp(d).year for d in report_dates_10q}
         _cf_q4dates = {f"{yr}-12-31" for yr in _cf_years}
-        _cf_keep    = report_dates_10q | _cf_q4dates
+        _cf_keep = report_dates_10q | _cf_q4dates
         cf_long = cf_long[cf_long["end"].dt.strftime("%Y-%m-%d").isin(_cf_keep)].copy()
         cf_long = cf_long.sort_values("end")
     elif drop_year_end_if_no_report_dates:
@@ -1875,43 +2012,88 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
         cf_long = cf_long.sort_values("end")
 
     # Compute Free Cash Flow (CFO - Capex) after filtering to the desired quarter ends
-    cf_long["Free Cash Flow"] = (
-        pd.to_numeric(cf_long["Cash From Operations (CFO)"], errors="coerce")
-        - pd.to_numeric(cf_long["Capex (Productive Assets)"], errors="coerce")
-    )
+    cf_long["Free Cash Flow"] = pd.to_numeric(
+        cf_long["Cash From Operations (CFO)"], errors="coerce"
+    ) - pd.to_numeric(cf_long["Capex (Productive Assets)"], errors="coerce")
 
     # Build wide CF table rows
     cf_rows = []
     cf_rows.append(wide_from_series(cf_long, "Net Income", "end", "Net Income", quarters))
-    cf_rows.append(wide_from_series(cf_long, "Stock-Based Compensation", "end", "Stock-Based Compensation", quarters))
-    if "Depreciation & Amortization" in cf_long.columns:
-        cf_rows.append(wide_from_series(cf_long, "Depreciation & Amortization", "end", "Depreciation & Amortization", quarters))
     cf_rows.append(
-        wide_from_series(cf_long, "Cash From Operations (CFO)", "end", "Cash From Operations (CFO)", quarters))
-    cf_rows.append(wide_from_series(cf_long, "Capex (Productive Assets)", "end", "Capex (Productive Assets)", quarters))
+        wide_from_series(
+            cf_long, "Stock-Based Compensation", "end", "Stock-Based Compensation", quarters
+        )
+    )
+    if "Depreciation & Amortization" in cf_long.columns:
+        cf_rows.append(
+            wide_from_series(
+                cf_long,
+                "Depreciation & Amortization",
+                "end",
+                "Depreciation & Amortization",
+                quarters,
+            )
+        )
+    cf_rows.append(
+        wide_from_series(
+            cf_long, "Cash From Operations (CFO)", "end", "Cash From Operations (CFO)", quarters
+        )
+    )
+    cf_rows.append(
+        wide_from_series(
+            cf_long, "Capex (Productive Assets)", "end", "Capex (Productive Assets)", quarters
+        )
+    )
     cf_rows.append(wide_from_series(cf_long, "Free Cash Flow", "end", "Free Cash Flow", quarters))
     cf_tbl = pd.concat(cf_rows, ignore_index=True)
 
     # Cash flow tag report (manual because CFO/Capex are derived)
     cf_rep = pd.DataFrame(
         [
-            {"Statement Line": "Net Income", "Resolved Tag": "NetIncomeLoss", "Reason": "preferred",
-             "Taxonomy": "us-gaap", "Unit": "USD"},
-            {"Statement Line": "Stock-Based Compensation", "Resolved Tag": "ShareBasedCompensation",
-             "Reason": "preferred", "Taxonomy": "us-gaap", "Unit": "USD"},
-            {"Statement Line": "Depreciation & Amortization",
-             "Resolved Tag": da_tag or "",
-             "Reason": "preferred|ytd_to_quarterly", "Taxonomy": "us-gaap", "Unit": "USD"},
-            {"Statement Line": "Cash From Operations (CFO)",
-             "Resolved Tag": "NetCashProvidedByUsedInOperatingActivities", "Reason": "preferred|ytd_to_quarterly",
-             "Taxonomy": "us-gaap", "Unit": "USD"},
-            {"Statement Line": "Capex (Productive Assets)", "Resolved Tag": " / ".join(capex_tags),
-             "Reason": "preferred_coalesce|ytd_to_quarterly", "Taxonomy": "us-gaap", "Unit": "USD"},
-            {"Statement Line": "Free Cash Flow", "Resolved Tag": "CFO - Capex", "Reason": "derived",
-             "Taxonomy": "us-gaap", "Unit": "USD"},
+            {
+                "Statement Line": "Net Income",
+                "Resolved Tag": "NetIncomeLoss",
+                "Reason": "preferred",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Stock-Based Compensation",
+                "Resolved Tag": "ShareBasedCompensation",
+                "Reason": "preferred",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Depreciation & Amortization",
+                "Resolved Tag": da_tag or "",
+                "Reason": "preferred|ytd_to_quarterly",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Cash From Operations (CFO)",
+                "Resolved Tag": "NetCashProvidedByUsedInOperatingActivities",
+                "Reason": "preferred|ytd_to_quarterly",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Capex (Productive Assets)",
+                "Resolved Tag": " / ".join(capex_tags),
+                "Reason": "preferred_coalesce|ytd_to_quarterly",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
+            {
+                "Statement Line": "Free Cash Flow",
+                "Resolved Tag": "CFO - Capex",
+                "Reason": "derived",
+                "Taxonomy": "us-gaap",
+                "Unit": "USD",
+            },
         ]
     )
-
 
     # --------------- Corporate Debt (Balance Sheet) ---------------
     # First tag with a value wins. These tags overlap (LongTermDebt includes its own
@@ -1929,16 +2111,26 @@ def run_companyfacts_pipeline(ticker: str, cik10: str, quarters: int) -> Tuple[p
         keep = [c for c in wide_debt.columns if c == "Line Item" or c in bs_tbl.columns]
         bs_tbl = pd.concat([bs_tbl, wide_debt[keep]], ignore_index=True)
     else:
-        logger.warning("[COMPANYFACTS] No corporate debt tag found. Fill in the Corporate Debt "
-                       "row from the borrowings note before you build the model.")
+        logger.warning(
+            "[COMPANYFACTS] No corporate debt tag found. Fill in the Corporate Debt "
+            "row from the borrowings note before you build the model."
+        )
 
-    tag_report = pd.concat([is_rep.assign(Statement="IS"), bs_rep.assign(Statement="BS"), cf_rep.assign(Statement="CF")], ignore_index=True)
+    tag_report = pd.concat(
+        [
+            is_rep.assign(Statement="IS"),
+            bs_rep.assign(Statement="BS"),
+            cf_rep.assign(Statement="CF"),
+        ],
+        ignore_index=True,
+    )
     return is_tbl, bs_tbl, cf_tbl, tag_report
 
 
 # ---------------------------------------------------------------------------
 # CLI and Main Entry Point
 # ---------------------------------------------------------------------------
+
 
 def main(argv: Optional[List[str]] = None) -> None:
     """Main entry point: parse arguments and run both extraction pipelines."""
@@ -1990,13 +2182,18 @@ def main(argv: Optional[List[str]] = None) -> None:
     logger.info("%s", cf_rep_path)
 
     logger.info("\nNotes:")
-    logger.info("1) Assets under custody may be blank. If it is not in statements, it is a KPI in MD&A, not GAAP.")
-    logger.info("2) If 'Other revenue' is noisy, tighten its regex from '\\bother\\b' to the exact label from the statement.")
+    logger.info(
+        "1) Assets under custody may be blank. If it is not in statements, it is a KPI in MD&A, not GAAP."
+    )
+    logger.info(
+        "2) If 'Other revenue' is noisy, tighten its regex from '\\bother\\b' to the exact label from the statement."
+    )
     logger.info("3) Securities Loaned is customer collateral. Corporate Debt is a separate row.")
 
 
 if __name__ == "__main__":
     import logging as _logging
+
     _logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(message)s",
