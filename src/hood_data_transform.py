@@ -9,7 +9,7 @@ Purpose:
   statements suitable for model building and analysis. This is the first step in
   the HOOD financial data pipeline.
 
-Inputs (data/ at repo root):
+Inputs (data/ at repo root, or data/sample/ with --sample):
   HOOD_companyfacts_IS_10Q.csv     Raw Income Statement data from SEC extraction
   HOOD_companyfacts_BS_10Q.csv     Raw Balance Sheet data from SEC extraction
   HOOD_companyfacts_CF_10Q.csv     Raw Cash Flow data from SEC extraction
@@ -18,8 +18,8 @@ Outputs (data/ at repo root):
   model_income_statement.csv       Cleaned, pivoted Income Statement (rows=items, cols=quarters)
   model_balance_sheet.csv          Cleaned, pivoted Balance Sheet (rows=items, cols=quarters)
   model_cash_flow.csv              Cleaned, pivoted Cash Flow (rows=items, cols=quarters)
-  manifest.json                    Period alignment metadata consumed by build_excel_model.py
-                                   and validate steps to ensure column consistency
+  manifest.json                    Period labels, plus a list of every cell that is an estimate
+                                   or a carried-forward balance. The workbook marks those cells.
 
 Run:
   python -m src.hood_data_transform
@@ -43,20 +43,19 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from config import DATA_DIR, TICKER
+from config import DATA_DIR, LAST_ACTUAL_YEAR, TICKER
 
-DATA_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
-# Map input file keys to their paths. These CSVs are produced by the upstream
-# SEC XBRL extraction pipeline and must exist before transformation can proceed.
-INPUT_FILES: dict[str, Path] = {
-    "IS": DATA_DIR / f"{TICKER}_companyfacts_IS_10Q.csv",
-    "BS": DATA_DIR / f"{TICKER}_companyfacts_BS_10Q.csv",
-    "CF": DATA_DIR / f"{TICKER}_companyfacts_CF_10Q.csv",
+# Raw input file names, looked up in data/ or data/sample/.
+INPUT_NAMES: dict[str, str] = {
+    "IS": f"{TICKER}_companyfacts_IS_10Q.csv",
+    "BS": f"{TICKER}_companyfacts_BS_10Q.csv",
+    "CF": f"{TICKER}_companyfacts_CF_10Q.csv",
 }
 
 # Output file paths. Each statement type produces its own CSV with cleaned,
@@ -78,17 +77,18 @@ LABEL_MAP: dict[str, str] = {
     "Other Revenue":                 "Other Revenue",
     # Income Statement — totals & costs
     "Total Revenue":                 "Total Revenue",
-    "Cost of Revenue":               "Cost of Revenue",
     "Operating Expenses":            "Operating Expenses",
     "Stock-Based Compensation":      "Stock-Based Compensation",
     "Tax Provision":                 "Tax Provision",
     "Net Income":                    "Net Income",
+    "Diluted Shares":                "Diluted Shares",
     # Balance Sheet
     "Cash & Equivalents":            "Cash & Cash Equivalents",
     "Restricted Cash":               "Restricted Cash",
     "Receivables":                   "Receivables",
     "Payables":                      "Payables",
-    "Total Debt (Proxy)":            "Total Debt",
+    "Securities Loaned":             "Securities Loaned",
+    "Corporate Debt":                "Corporate Debt",
     "Total Equity":                  "Stockholders' Equity",
     # Cash Flow
     "Depreciation & Amortization":   "Depreciation & Amortization",
@@ -106,18 +106,19 @@ ROW_ORDER: dict[str, list[str]] = {
         "Net Interest Revenue",
         "Other Revenue",
         "Total Revenue",
-        "Cost of Revenue",
         "Operating Expenses",
         "Stock-Based Compensation",
         "Tax Provision",
         "Net Income",
+        "Diluted Shares",
     ],
     "BS": [
         "Cash & Cash Equivalents",
         "Restricted Cash",
         "Receivables",
         "Payables",
-        "Total Debt",
+        "Securities Loaned",
+        "Corporate Debt",
         "Stockholders' Equity",
     ],
     "CF": [
@@ -190,7 +191,8 @@ def _validate(df: pd.DataFrame, stmt: str, filepath: str) -> None:
 
     # 1. Detect monotonically non-decreasing rows within any calendar year
     #    (strong signal that values are YTD cumulative, not true quarterly).
-    for row_label in df.index:
+    #    Balances are snapshots, so this does not apply to the balance sheet.
+    for row_label in (df.index if stmt != "BS" else []):
         row = pd.to_numeric(df.loc[row_label], errors="coerce")
         row = row.dropna()
         if row.empty:
@@ -241,7 +243,48 @@ def _validate(df: pd.DataFrame, stmt: str, filepath: str) -> None:
             logger.warning("%s", msg)
 
 
-def load_and_transform(filepath: str, stmt: str) -> pd.DataFrame:
+SEGMENTS = ["Transaction-based Revenue", "Net Interest Revenue", "Other Revenue"]
+
+
+def _estimate_q4_segments(df: pd.DataFrame, flags: list[dict[str, str]]) -> None:
+    """Fill missing Q4 segment revenue from that year's Q1-Q3 mix, and flag it.
+
+    Total revenue for Q4 comes from the 10-K, but the segment split comes from the
+    10-Q note schedules, which have no Q4. Reported Q4 segments are always kept.
+    Only a quarter with a total and no segments is estimated.
+    """
+    if not {"Total Revenue", *SEGMENTS} <= set(df.index):
+        return
+    for col in df.columns:
+        total = df.loc["Total Revenue", col]
+        if col.month != 12 or pd.isna(total) or df.loc[SEGMENTS, col].notna().any():
+            continue
+        interim = [c for c in df.columns if c.year == col.year and c.month != 12]
+        known = df.loc[["Total Revenue", *SEGMENTS], interim].dropna(axis=1)
+        if known.shape[1] < 2:
+            continue
+        mix = (known.loc[SEGMENTS] / known.loc["Total Revenue"]).mean(axis=1)
+        for seg in SEGMENTS[:2]:
+            df.loc[seg, col] = round(total * mix[seg], 1)
+        df.loc["Other Revenue", col] = round(total - df.loc[SEGMENTS[:2], col].sum(), 1)
+        for seg in SEGMENTS:
+            flags.append({"line": seg, "period": quarter_label(col), "kind": "estimated"})
+        logger.warning("  [IS] %s segment revenue is an estimate from the Q1-Q3 mix",
+                       quarter_label(col))
+
+
+def _forward_fill(df: pd.DataFrame, flags: list[dict[str, str]]) -> pd.DataFrame:
+    """Carry a missing balance forward from the last quarter, and flag every cell filled."""
+    filled = df.ffill(axis=1)
+    for line, col in zip(*((df.isna() & filled.notna()).to_numpy().nonzero())):
+        flags.append({"line": str(df.index[line]), "period": quarter_label(df.columns[col]),
+                      "kind": "forward_filled"})
+        logger.warning("  [BS] %s %s is missing. Carried forward from the prior quarter.",
+                       df.index[line], quarter_label(df.columns[col]))
+    return filled
+
+
+def load_and_transform(filepath: str, stmt: str) -> tuple[pd.DataFrame, list[dict[str, str]]]:
     """
     Load a raw companyfacts CSV and return a clean, pivoted DataFrame.
 
@@ -255,7 +298,8 @@ def load_and_transform(filepath: str, stmt: str) -> pd.DataFrame:
               forward-fill settings.
 
     Returns:
-        A pandas DataFrame with shape (num_line_items, num_quarters) where:
+        (df, flags). flags lists every cell that is an estimate or a carried-forward
+        balance, as {"line", "period", "kind"}. df has shape (line items, quarters):
         - Index: Clean line item names (e.g., "Total Revenue")
         - Columns: Quarter labels (e.g., "Q3 2025")
         - Values: Numeric amounts in millions (scaled from raw dollars)
@@ -303,62 +347,21 @@ def load_and_transform(filepath: str, stmt: str) -> pd.DataFrame:
     #    (SEC XBRL data is typically in raw dollars; our model operates in millions)
     df = (df / 1_000_000).round(1)
 
-    # 5a. Derive Q4 segment revenue via proportional allocation (IS only).
-    #     XBRL has Total Revenue for Q4 (from 10-K) but segment breakdowns
-    #     (Txn, NI Rev, Other) come from 10-Q XLSX note schedules which don't
-    #     cover Q4. For Q4 columns where Total Revenue exists but segments are
-    #     NaN, allocate Total Revenue using the average segment mix from the
-    #     preceding Q1-Q3 of the same fiscal year.
-    if stmt == "IS":
-        _seg_labels = ["Transaction-based Revenue", "Net Interest Revenue", "Other Revenue"]
-        _total_label = "Total Revenue"
-        if _total_label in df.index and all(s in df.index for s in _seg_labels):
-            for col in df.columns:
-                _dt = col
-                _has_total = pd.notna(df.loc[_total_label, col]) and df.loc[_total_label, col] != 0
-                _segs_missing = all(pd.isna(df.loc[s, col]) for s in _seg_labels)
-                if _has_total and _segs_missing and hasattr(_dt, 'month') and _dt.month == 12:
-                    # Find Q1-Q3 of the same fiscal year
-                    yr = _dt.year
-                    _q13_cols = [c for c in df.columns
-                                 if hasattr(c, 'year') and c.year == yr and c.month != 12]
-                    if _q13_cols:
-                        _q13_totals = df.loc[_total_label, _q13_cols].apply(
-                            pd.to_numeric, errors="coerce"
-                        )
-                        _q4_total = df.loc[_total_label, col]
-                        for seg in _seg_labels:
-                            _q13_seg = df.loc[seg, _q13_cols].apply(
-                                pd.to_numeric, errors="coerce"
-                            )
-                            _valid = _q13_totals.notna() & _q13_seg.notna() & (_q13_totals != 0)
-                            if _valid.sum() >= 2:
-                                _share = (_q13_seg[_valid] / _q13_totals[_valid]).mean()
-                                df.loc[seg, col] = round(_q4_total * _share, 1)
-                        # Reconcile: adjust "Other Revenue" so segments sum to Total
-                        _seg_sum = sum(df.loc[s, col] for s in _seg_labels
-                                       if pd.notna(df.loc[s, col]))
-                        _residual = round(_q4_total - _seg_sum, 1)
-                        if abs(_residual) > 0.05:
-                            df.loc["Other Revenue", col] = round(
-                                (df.loc["Other Revenue", col] or 0) + _residual, 1
-                            )
-                        logger.info(
-                            "  [IS] Derived Q4 %d segment revenue via proportional allocation "
-                            "(Total=%.1fM, Txn=%.1fM, NI=%.1fM, Other=%.1fM)",
-                            yr, _q4_total,
-                            df.loc["Transaction-based Revenue", col],
-                            df.loc["Net Interest Revenue", col],
-                            df.loc["Other Revenue", col],
-                        )
+    # The model values the company at the end of LAST_ACTUAL_YEAR and grows that year.
+    # Later quarters would shift the base year without moving the FY labels.
+    later = [c for c in df.columns if c.year > LAST_ACTUAL_YEAR]
+    if later:
+        logger.warning("  [%s] Dropping %d quarter(s) after FY%d: the forecast starts there.",
+                       stmt, len(later), LAST_ACTUAL_YEAR)
+        df = df.drop(columns=later)
 
-    # 5b. Forward-fill sparse quarters (Balance Sheet only).
-    #     Balance Sheet accounts are snapshots; if Q2 is missing but Q1 has a value,
-    #     assume Q2 carried the same amount forward. This does NOT apply to Income
-    #     Statement or Cash Flow, which measure period activity and require actual
-    #     reported values (forward-filling would overstate actual period performance).
+    # 5. Fill gaps, and keep a record of every cell filled. Balances may be carried
+    #    forward. Flows never are.
+    flags: list[dict[str, str]] = []
+    if stmt == "IS":
+        _estimate_q4_segments(df, flags)
     if stmt in FFILL_STATEMENTS:
-        df = df.ffill(axis=1)
+        df = _forward_fill(df, flags)
 
     # 6. Reorder rows to canonical presentation order.
     #    Desired items appear first (in defined order), then any unexpected rows
@@ -373,7 +376,7 @@ def load_and_transform(filepath: str, stmt: str) -> pd.DataFrame:
 
     # 8. Validate data quality and emit warnings
     _validate(df, stmt, filepath)
-    return df
+    return df, flags
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +425,7 @@ def _check_data_quality(df: pd.DataFrame, name: str) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
-def main() -> None:
+def main(raw_dir: Path = DATA_DIR) -> None:
     """
     Orchestrate the full HOOD data transformation pipeline.
 
@@ -436,33 +439,37 @@ def main() -> None:
          build_excel_model.py to verify column consistency without hardcoding).
       7. Log completion and next steps.
 
+    Args:
+        raw_dir: Folder that holds the raw CSVs. data/ for a live run, data/sample/
+                 for the committed snapshot. Outputs always go to DATA_DIR.
+
     Environment Variables:
         LOG_LEVEL: Logging level (DEBUG, INFO, WARNING, ERROR). Defaults to INFO.
 
     Raises:
-        RuntimeError: If any INPUT_FILES do not exist at runtime.
+        FileNotFoundError: If a raw CSV is missing.
         ValueError: If data-quality checks fail for any statement.
     """
     logger.info("%s Data Transformation", TICKER)
     logger.info("=" * 44)
 
     # Fail fast if input files are missing; pipeline cannot proceed.
-    missing = [str(f) for f in INPUT_FILES.values() if not os.path.exists(f)]
+    input_files = {key: raw_dir / name for key, name in INPUT_NAMES.items()}
+    missing = [str(f) for f in input_files.values() if not f.exists()]
     if missing:
         raise FileNotFoundError(
             "Missing input file(s):\n"
             + "\n".join(f"  - {f}" for f in missing)
             + "\n\nThese CSVs are produced by the SEC extraction step.\n"
-            "Run:  python -m src.hood_sec_extract_v3 --ticker HOOD --quarters 10"
+            "Run:  python -m src.hood_sec_extract_v3 --ticker HOOD --quarters 10\n"
+            "Or use the committed snapshot:  python main.py --sample"
         )
-
-    _names = {"IS": "Income Statement", "BS": "Balance Sheet", "CF": "Cash Flow"}
 
     # Load and transform each statement type.
     dfs: dict[str, pd.DataFrame] = {}
+    flags: dict[str, list[dict[str, str]]] = {}
     for key in ("IS", "BS", "CF"):
-        src = INPUT_FILES[key]
-        dfs[key] = load_and_transform(str(src), key)
+        dfs[key], flags[key] = load_and_transform(str(input_files[key]), key)
 
     df_is = dfs["IS"]
     df_bs = dfs["BS"]
@@ -475,7 +482,7 @@ def main() -> None:
 
     # Write cleaned CSVs to data/ directory.
     for key, df in (("IS", df_is), ("BS", df_bs), ("CF", df_cf)):
-        src = INPUT_FILES[key]
+        src = input_files[key]
         dst = OUTPUT_FILES[key]
 
         df.to_csv(dst)
@@ -496,6 +503,7 @@ def main() -> None:
                 "count":   len(df.columns),
                 "first":   df.columns[0]  if len(df.columns) else None,
                 "last":    df.columns[-1] if len(df.columns) else None,
+                "filled_cells": flags[key],
             }
             for key, df in (("IS", df_is), ("BS", df_bs), ("CF", df_cf))
         },
